@@ -18,9 +18,11 @@ from diffusers.models.attention_processor import Attention, AttnProcessor
 
 class AttentionStoreProcessor(AttnProcessor):
     """Attention Processor used to store cross-attention maps for steering"""
-    def __init__(self, model=None):
+    def __init__(self, model=None, name=None):
         super().__init__()
         self.model = model  # Reference to the main model instance
+        # [논문 반영] 등록 시점에 모듈 이름을 저장 (매 호출마다 named_modules()를 순회하지 않도록)
+        self.name = name
 
     def __call__(self, attn: Attention, hidden_states, encoder_hidden_states=None, attention_mask=None, temb=None):
         batch_size, sequence_length, _ = hidden_states.shape
@@ -51,10 +53,14 @@ class AttentionStoreProcessor(AttnProcessor):
         attention_probs = torch.nn.functional.softmax(attention_scores, dim=-1)
         
         # Store cross-attention probabilities in the model instance
-        if is_cross_attention and self.model is not None:
+        # [논문 반영] store_attention=False(생성 단계 등)일 때는 저장하지 않음
+        store_enabled = self.model is not None and getattr(self.model, "store_attention", True)
+        if is_cross_attention and store_enabled:
             # Get the name of the current block
-            for name, module in self.model.pipeline.unet.named_modules():
-                if module == attn and "attn2" in name and "up_blocks" in name:
+            # [초안] for name, module in self.model.pipeline.unet.named_modules():
+            # [초안]     if module == attn and "attn2" in name and "up_blocks" in name:
+            for name in [self.name] if self.name is not None else []:
+                if "attn2" in name and "up_blocks" in name:  # decoder cross-attention만 사용
                     try:
                         num_heads = attn.heads
                         total_elements = attention_probs.numel()
@@ -74,7 +80,9 @@ class AttentionStoreProcessor(AttnProcessor):
                             )
                             if not hasattr(self.model, "attention_maps"):
                                 self.model.attention_maps = {}
-                            self.model.attention_maps[name] = reshaped_probs.detach().clone()
+                            # [초안] self.model.attention_maps[name] = reshaped_probs.detach().clone()
+                            # [논문 반영] detach 하면 L_attn의 gradient가 끊겨 학습에 반영되지 않음 → 그래프 유지
+                            self.model.attention_maps[name] = reshaped_probs
                         else:
                             print(f"Warning: Attention shape mismatch - Elements: {total_elements}, Expected: {expected_size}")
                     except Exception as e:
@@ -89,10 +97,20 @@ class AttentionStoreProcessor(AttnProcessor):
         return hidden_states
 
 class DefectFillModel(nn.Module):
-    def __init__(self, device="cuda", lora_rank=8, lora_alpha=16, seed=42, placeholder_token="<defect>"):
+    def __init__(self, device="cuda", lora_rank=8, lora_alpha=16, seed=42, placeholder_token="sks",
+                 lora_dropout=0.1, torch_dtype=torch.float16, use_new_token=False):
+        """
+        [논문 반영]
+        - placeholder_token: 논문은 [V*] 토큰으로 기존 단어 "sks"를 사용 (초안 기본값: "<defect>")
+        - use_new_token: True면 초안 방식(새 토큰 추가 + "defect" 임베딩으로 초기화) 사용
+        - lora_dropout: 논문 Appendix A, dropout 0.1
+        - torch_dtype: 학습은 float32 권장(fp16 가중치로 AdamW 학습 시 불안정), 생성은 float16 가능
+        """
         super().__init__()
         torch.manual_seed(seed)
         self.device = device
+        self.torch_dtype = torch_dtype
+        self.store_attention = True  # cross-attention map 저장 여부
         
         # Base Model ID
         hf_model_id = "sd2-community/stable-diffusion-2-inpainting"
@@ -107,7 +125,7 @@ class DefectFillModel(nn.Module):
                 
                 self.pipeline = StableDiffusionInpaintPipeline.from_pretrained(
                     local_model_path,
-                    torch_dtype=torch.float16
+                    torch_dtype=self.torch_dtype
                 ).to(device)
                 
                 self.scheduler = DDIMScheduler.from_pretrained(
@@ -118,12 +136,12 @@ class DefectFillModel(nn.Module):
                 print("[Warning] modelscope not installed. Try: pip install modelscope")
                 print("[Info] Attempting HuggingFace fallback...")
                 self.pipeline = StableDiffusionInpaintPipeline.from_pretrained(
-                    hf_model_id, torch_dtype=torch.float16
+                    hf_model_id, torch_dtype=self.torch_dtype
                 ).to(device)
                 self.scheduler = DDIMScheduler.from_pretrained(hf_model_id, subfolder="scheduler")
         else:
             self.pipeline = StableDiffusionInpaintPipeline.from_pretrained(
-                hf_model_id, torch_dtype=torch.float16
+                hf_model_id, torch_dtype=self.torch_dtype
             ).to(device)
             self.scheduler = DDIMScheduler.from_pretrained(hf_model_id, subfolder="scheduler")
         
@@ -132,41 +150,59 @@ class DefectFillModel(nn.Module):
         
         # ========== Textual Inversion: Add learnable defect token [V*] ==========
         self.placeholder_token = placeholder_token
-        
-        # Add new token to tokenizer
-        num_added_tokens = self.pipeline.tokenizer.add_tokens([self.placeholder_token])
-        if num_added_tokens == 0:
-            print(f"[Warning] Token {self.placeholder_token} already exists in tokenizer")
+        self.use_new_token = use_new_token
+
+        if self.use_new_token:
+            # ---------- [초안 방식] 새 토큰 추가 + "defect" 임베딩으로 초기화 ----------
+            # 주의: get_peft_model 이후 임베딩은 freeze 되므로 이 토큰 임베딩은 학습되지 않음
+            # Add new token to tokenizer
+            num_added_tokens = self.pipeline.tokenizer.add_tokens([self.placeholder_token])
+            if num_added_tokens == 0:
+                print(f"[Warning] Token {self.placeholder_token} already exists in tokenizer")
+            else:
+                print(f"[Textual Inversion] Added {num_added_tokens} new token: {self.placeholder_token}")
+
+            # Resize text encoder embeddings
+            self.pipeline.text_encoder.resize_token_embeddings(len(self.pipeline.tokenizer))
+
+            # Get ID for the new token
+            self.placeholder_token_id = self.pipeline.tokenizer.convert_tokens_to_ids(self.placeholder_token)
+            print(f"[Textual Inversion] placeholder_token_id = {self.placeholder_token_id}")
+
+            # Initialize new token with the embedding of "defect"
+            initializer_token = "defect"
+            initializer_token_ids = self.pipeline.tokenizer.encode(initializer_token, add_special_tokens=False)
+            if len(initializer_token_ids) > 0:
+                initializer_token_id = initializer_token_ids[0]
+                token_embeds = self.pipeline.text_encoder.get_input_embeddings().weight.data
+                token_embeds[self.placeholder_token_id] = token_embeds[initializer_token_id].clone()
+                print(f"[Textual Inversion] Initialized '{self.placeholder_token}' using '{initializer_token}' (id={initializer_token_id})")
         else:
-            print(f"[Textual Inversion] Added {num_added_tokens} new token: {self.placeholder_token}")
-        
-        # Resize text encoder embeddings
-        self.pipeline.text_encoder.resize_token_embeddings(len(self.pipeline.tokenizer))
-        
-        # Get ID for the new token
-        self.placeholder_token_id = self.pipeline.tokenizer.convert_tokens_to_ids(self.placeholder_token)
-        print(f"[Textual Inversion] placeholder_token_id = {self.placeholder_token_id}")
-        
-        # Initialize new token with the embedding of "defect"
-        initializer_token = "defect"
-        initializer_token_ids = self.pipeline.tokenizer.encode(initializer_token, add_special_tokens=False)
-        if len(initializer_token_ids) > 0:
-            initializer_token_id = initializer_token_ids[0]
-            token_embeds = self.pipeline.text_encoder.get_input_embeddings().weight.data
-            token_embeds[self.placeholder_token_id] = token_embeds[initializer_token_id].clone()
-            print(f"[Textual Inversion] Initialized '{self.placeholder_token}' using '{initializer_token}' (id={initializer_token_id})")
-        
+            # ---------- [논문 반영] 기존 vocabulary의 희귀 단어 "sks"를 [V*]로 사용 ----------
+            # 토큰 추가 없이 LoRA(text encoder + UNet)로 개념을 학습
+            token_ids = self.pipeline.tokenizer.encode(self.placeholder_token, add_special_tokens=False)
+            if len(token_ids) != 1:
+                raise ValueError(
+                    f"[V*] 토큰 '{self.placeholder_token}'이 {len(token_ids)}개 토큰으로 분리됩니다. "
+                    f"단일 토큰 단어를 사용하세요 (논문: 'sks')."
+                )
+            self.placeholder_token_id = token_ids[0]
+            print(f"[V*] Using existing token '{self.placeholder_token}' (id={self.placeholder_token_id})")
+
         # LoRA Configuration
+        # [논문 반영] Appendix A: rank 8, scaling factor 16, dropout 0.1, projection matrices만 학습
         unet_lora_config = LoraConfig(
             r=lora_rank,
             lora_alpha=lora_alpha,
+            lora_dropout=lora_dropout,
             target_modules=["to_q", "to_k", "to_v", "to_out.0"],
             init_lora_weights="gaussian"
         )
-        
+
         text_encoder_lora_config = LoraConfig(
             r=lora_rank,
             lora_alpha=lora_alpha,
+            lora_dropout=lora_dropout,
             target_modules=["q_proj", "k_proj", "v_proj", "out_proj"],
             init_lora_weights="gaussian"
         )
@@ -191,7 +227,8 @@ class DefectFillModel(nn.Module):
         self.attention_maps = {}
         for name, module in self.pipeline.unet.named_modules():
             if isinstance(module, Attention) and "attn2" in name:  # Target Cross-Attention only
-                module.processor = AttentionStoreProcessor(model=self)
+                # [초안] module.processor = AttentionStoreProcessor(model=self)
+                module.processor = AttentionStoreProcessor(model=self, name=name)
 
     def get_attention_loss(self, mask_latents: torch.Tensor) -> torch.Tensor:
         """
@@ -290,12 +327,21 @@ class DefectFillModel(nn.Module):
         mask_latents: torch.Tensor,
         timesteps: torch.Tensor,
         encoder_hidden_states: torch.Tensor,
+        compute_attention_loss: bool = True,
+        attention_target_mask: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         """
         Training Forward Pass - Implements 9-channel input.
         Input format: [noisy_latents(4), masked_background(4), mask(1)]
+
+        [논문 반영]
+        - compute_attention_loss: L_attn은 object branch(P_obj) forward에서만 계산 (Sec. 3.2)
+        - attention_target_mask: L_attn의 목표 마스크. 논문은 결함 마스크 M 사용.
+          object branch의 입력 마스크는 M_rand이므로 결함 마스크를 별도로 넘겨야 함.
+          None이면 초안과 동일하게 mask_latents를 사용.
         """
         self.attention_maps = {}
+        self.store_attention = compute_attention_loss
         concat_latents = torch.cat([noisy_latents, masked_image_latents, mask_latents], dim=1)
         
         noise_pred = self.pipeline.unet(
@@ -304,8 +350,15 @@ class DefectFillModel(nn.Module):
             encoder_hidden_states=encoder_hidden_states,
         ).sample
         
-        attention_loss = self.get_attention_loss(mask_latents)
-        
+        # [초안] attention_loss = self.get_attention_loss(mask_latents)
+        if compute_attention_loss:
+            target_mask = attention_target_mask if attention_target_mask is not None else mask_latents
+            attention_loss = self.get_attention_loss(target_mask)
+        else:
+            attention_loss = torch.tensor(0.0, device=noise_pred.device)
+        self.attention_maps = {}  # 그래프 참조 해제
+        self.store_attention = True
+
         return {
             "noise_pred": noise_pred,
             "attention_loss": attention_loss
@@ -322,7 +375,11 @@ class DefectFillModel(nn.Module):
         return self.compute_masked_mse(noise_pred, noise, mask_latents)
     
     def compute_object_loss(self, noise_pred: torch.Tensor, noise: torch.Tensor, mask_latents: torch.Tensor, alpha: float = 0.3) -> torch.Tensor:
-        """L_obj loss: Uses weighted mask M' = M + alpha*(1-M) to preserve object context"""
+        """L_obj loss: Uses weighted mask M' = M + alpha*(1-M) to preserve object context
+
+        [논문 반영] Eq.(7)의 M은 **결함 마스크**입니다 (M_rand 아님).
+        → 결함 영역 가중치 1, 나머지 영역 가중치 alpha(0.3). mask_latents에 결함 마스크를 넘기세요.
+        """
         weighted_mask = mask_latents + alpha * (1 - mask_latents)
         return self.compute_masked_mse(noise_pred, noise, weighted_mask)
     
@@ -344,6 +401,7 @@ class DefectFillModel(nn.Module):
         device = image.device
         dtype = image.dtype
         batch_size = image.shape[0]
+        self.store_attention = False  # 생성 시에는 attention map 저장 불필요
         
         # Normalize image to [-1, 1] if needed
         if image.min() >= 0 and image.max() <= 1:
@@ -372,11 +430,13 @@ class DefectFillModel(nn.Module):
         latents = torch.randn(latents_clean.shape, generator=generator, device=device, dtype=dtype)
         
         # Denoising loop
-        for t in self.scheduler.timesteps:
+        timesteps = self.scheduler.timesteps
+        for i, t in enumerate(timesteps):
             # Generate background noise for current timestep (for background preservation)
-            noise_for_bg = torch.randn(latents_clean.shape, generator=generator, device=device, dtype=dtype)
-            latents_background = self.scheduler.add_noise(latents_clean, noise_for_bg, t)
-            
+            # [초안] 아래 코드는 step 후(t-1 시점) latent에 t 시점 noise의 배경을 합성 → 한 step 어긋남
+            # noise_for_bg = torch.randn(latents_clean.shape, generator=generator, device=device, dtype=dtype)
+            # latents_background = self.scheduler.add_noise(latents_clean, noise_for_bg, t)
+
             # Prepare inputs for CFG
             latent_input = torch.cat([latents] * 2)
             masked_input = torch.cat([masked_image_latents] * 2)
@@ -396,7 +456,16 @@ class DefectFillModel(nn.Module):
             noise_pred = noise_pred_uncond + guidance_scale * (noise_pred_cond - noise_pred_uncond)
             
             latents = self.scheduler.step(noise_pred, t, latents).prev_sample
-            
+
+            # [논문 반영] step 결과(다음 timestep)와 같은 시점으로 정상 이미지 latent를 diffuse (Eq. 1)
+            # 마지막 step 이후에는 noise 없는 원본 latent로 배경을 채움
+            if i < len(timesteps) - 1:
+                prev_t = timesteps[i + 1]
+                noise_for_bg = torch.randn(latents_clean.shape, generator=generator, device=device, dtype=dtype)
+                latents_background = self.scheduler.add_noise(latents_clean, noise_for_bg, prev_t)
+            else:
+                latents_background = latents_clean
+
             # ========== KEY STEP: Iterative Background Preservation ==========
             latents = mask_latents * latents + (1 - mask_latents) * latents_background
         
@@ -404,5 +473,6 @@ class DefectFillModel(nn.Module):
         latents = latents / self.pipeline.vae.config.scaling_factor
         with torch.no_grad():
             images = self.pipeline.vae.decode(latents).sample
-        
+
+        self.store_attention = True
         return (images + 1) / 2  # Convert back to [0, 1] range

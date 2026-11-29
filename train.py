@@ -66,7 +66,15 @@ def train(args):
         "unet_lr": args.unet_lr,
         "lr_warmup_steps": args.lr_warmup_steps,
         "save_steps": args.save_steps,
-        "seed": args.seed
+        "seed": args.seed,
+        # [논문 반영] 추가 설정
+        "lora_dropout": args.lora_dropout,
+        "placeholder_token": args.placeholder_token,
+        "use_new_token": args.use_new_token,
+        "train_ratio": args.train_ratio,
+        "split_seed": args.split_seed,
+        "resize_to_target": args.resize_to_target,
+        "mixed_precision": args.mixed_precision
     }
     config_path = os.path.join(args.output_dir, "train_config.json")
     with open(config_path, "w") as f:
@@ -83,15 +91,29 @@ def train(args):
         batch_size=args.batch_size,
         defect_type=args.defect_type,
         dilate_mask=args.dilate_mask,
-        mask_kernel_size=args.mask_kernel_size
+        mask_kernel_size=args.mask_kernel_size,
+        train_ratio=args.train_ratio,
+        split_seed=args.split_seed,
+        resize_to_target=args.resize_to_target
     )
-    
+
+    # [논문 반영] 학습 가중치는 float32로 로드 (초안: fp16 가중치 그대로 AdamW 학습 → 수치 불안정)
+    # 메모리/속도가 필요하면 --mixed_precision fp16/bf16 으로 autocast 사용
+    weight_dtype = torch.float32
+    use_autocast = args.mixed_precision != "no" and device.type == "cuda"
+    autocast_dtype = torch.bfloat16 if args.mixed_precision == "bf16" else torch.float16
+    scaler = torch.cuda.amp.GradScaler(enabled=(args.mixed_precision == "fp16" and device.type == "cuda"))
+
     # Initialize model
     model = DefectFillModel(
         device=device,
         lora_rank=args.lora_rank,
         lora_alpha=args.lora_alpha,
-        seed=args.seed
+        seed=args.seed,
+        placeholder_token=args.placeholder_token,
+        lora_dropout=args.lora_dropout,
+        torch_dtype=weight_dtype,
+        use_new_token=args.use_new_token
     )
     
     # Set up optimizers with specific learning rates for Text Encoder and UNet
@@ -143,10 +165,11 @@ def train(args):
                 break
                 
             # Move data to device
-            images = batch["image"].to(device, dtype=torch.float16)
-            masks = batch["mask"].to(device, dtype=torch.float16)
-            backgrounds = batch["background"].to(device, dtype=torch.float16)
-            adjusted_masks = batch["adjusted_mask"].to(device, dtype=torch.float16)
+            # [초안] dtype=torch.float16 → [논문 반영] weight_dtype(float32)
+            images = batch["image"].to(device, dtype=weight_dtype)
+            masks = batch["mask"].to(device, dtype=weight_dtype)
+            backgrounds = batch["background"].to(device, dtype=weight_dtype)
+            adjusted_masks = batch["adjusted_mask"].to(device, dtype=weight_dtype)
             is_defect = batch["is_defect"]
             
             # Ensure we only process defective samples
@@ -185,7 +208,10 @@ def train(args):
             # Reset attention maps
             if hasattr(model, 'attention_maps'):
                 model.attention_maps = {}
-            
+
+            autocast_ctx = torch.autocast(device_type="cuda", dtype=autocast_dtype, enabled=use_autocast)
+            autocast_ctx.__enter__()
+
             # ========== PHASE 1: Defect Branch (Defect Texture Learning) ==========
             # Using <defect> learnable token for concept isolation
             defect_prompts = [f"A photo of {model.placeholder_token}" for _ in range(len(defect_samples))]
@@ -212,18 +238,21 @@ def train(args):
             mask_latents = F.interpolate(defect_masks, size=(latents.shape[2], latents.shape[3]))
             
             # Forward pass (9-channel input)
+            # [논문 반영] L_attn은 object branch에서 계산하므로 여기서는 attention map을 저장하지 않음
             outputs = model(
                 noisy_latents=noisy_latents,
                 masked_image_latents=masked_image_latents,
                 mask_latents=mask_latents,
                 timesteps=timesteps,
-                encoder_hidden_states=text_embeddings
+                encoder_hidden_states=text_embeddings,
+                compute_attention_loss=False
             )
-            
+
             # Compute losses
             noise_pred = outputs["noise_pred"]
             defect_loss = model.compute_defect_loss(noise_pred, noise, mask_latents)
-            attention_loss = outputs.get("attention_loss", torch.tensor(0.0, device=device))
+            # [초안] attention_loss = outputs.get("attention_loss", torch.tensor(0.0, device=device))
+            # → 초안은 defect branch(P_def)의 attention map으로 L_attn 계산. 논문은 object branch(P_obj) 사용
             
             # ========== PHASE 2: Object Branch (Object Integrity Learning) ==========
             # Generate random masks for structural context learning
@@ -245,9 +274,14 @@ def train(args):
             obj_text_embeddings = model.get_text_embeddings(obj_prompts, enable_grad=True)
             
             # Forward pass for Object Branch
-            obj_noise = torch.randn_like(latents)
-            obj_timesteps = torch.randint(0, noise_scheduler.config.num_train_timesteps, (latents.shape[0],), device=device)
-            obj_noisy_latents = noise_scheduler.add_noise(latents, obj_noise, obj_timesteps)
+            # [초안] object branch에서 noise/timestep을 새로 샘플링
+            # obj_noise = torch.randn_like(latents)
+            # obj_timesteps = torch.randint(0, noise_scheduler.config.num_train_timesteps, (latents.shape[0],), device=device)
+            # obj_noisy_latents = noise_scheduler.add_noise(latents, obj_noise, obj_timesteps)
+            # [논문 반영] "L_obj shares the same sampled values for ε, t, and x_t as the defect loss"
+            obj_noise = noise
+            obj_timesteps = timesteps
+            obj_noisy_latents = noisy_latents
             
             with torch.no_grad():
                 random_masked_images = defect_images * (1 - random_masks)
@@ -261,14 +295,22 @@ def train(args):
                 masked_image_latents=random_masked_image_latents,
                 mask_latents=random_mask_latents,
                 timesteps=obj_timesteps,
-                encoder_hidden_states=obj_text_embeddings
+                encoder_hidden_states=obj_text_embeddings,
+                compute_attention_loss=True,
+                attention_target_mask=mask_latents  # [논문 반영] L_attn 목표는 결함 마스크 M (Eq. 8)
             )
-            
-            object_loss = model.compute_object_loss(obj_outputs["noise_pred"], obj_noise, random_mask_latents, alpha=args.alpha)
-            
+
+            # [논문 반영] Eq.(8): object branch forward의 decoder cross-attention map 사용
+            attention_loss = obj_outputs["attention_loss"]
+
+            # [초안] object_loss = model.compute_object_loss(obj_outputs["noise_pred"], obj_noise, random_mask_latents, alpha=args.alpha)
+            # [논문 반영] Eq.(7): M' = M + α(1-M), M은 결함 마스크
+            object_loss = model.compute_object_loss(obj_outputs["noise_pred"], obj_noise, mask_latents, alpha=args.alpha)
+
             # Total Loss Calculation
             total_loss = args.lambda_defect * defect_loss + args.lambda_obj * object_loss + args.lambda_attn * attention_loss
             total_loss = total_loss / args.gradient_accumulation_steps
+            autocast_ctx.__exit__(None, None, None)
             
             # NaN Check
             if torch.isnan(total_loss):
@@ -277,12 +319,15 @@ def train(args):
                 optimizer.zero_grad()
                 continue
             
-            total_loss.backward()
+            # [초안] total_loss.backward()
+            scaler.scale(total_loss).backward()  # fp16 autocast가 아니면 scaler는 no-op
             accumulation_step += 1
-            
+
             # Optimization step
             if accumulation_step >= args.gradient_accumulation_steps:
-                optimizer.step()
+                # [초안] optimizer.step()
+                scaler.step(optimizer)
+                scaler.update()
                 optimizer.zero_grad()
                 accumulation_step = 0
                 
@@ -331,7 +376,8 @@ if __name__ == "__main__":
     # Training Config
     parser.add_argument("--config_name", type=str, default="base", help="Experiment name (base/tex/obj)")
     parser.add_argument("--defect_type", type=str, default=None, help="Specific defect type to train on")
-    parser.add_argument("--batch_size", type=int, default=2)
+    # [초안] default=2 (+ gradient_accumulation 2) → [논문 반영] batch size 4
+    parser.add_argument("--batch_size", type=int, default=4)
     parser.add_argument("--lora_rank", type=int, default=8)
     parser.add_argument("--lora_alpha", type=int, default=16)
     parser.add_argument("--text_encoder_lr", type=float, default=4e-5)
@@ -341,14 +387,26 @@ if __name__ == "__main__":
     parser.add_argument("--save_steps", type=int, default=500)
     parser.add_argument("--seed", type=int, default=-1, help="-1 for timestamp-based seed")
     parser.add_argument("--resume_from", type=str, default=None)
-    parser.add_argument("--gradient_accumulation_steps", type=int, default=2)
+    # [초안] default=2 → [논문 반영] 1 (batch 4를 한 번에)
+    parser.add_argument("--gradient_accumulation_steps", type=int, default=1)
     parser.add_argument("--dilate_mask", type=str, default="False", help="Whether to dilate masks (True/False)")
     parser.add_argument("--mask_kernel_size", type=int, default=3, help="Size of dilation kernel (must be odd, e.g. 3, 5, 7)")
-    
+
+    # [논문 반영] 추가 인자
+    parser.add_argument("--lora_dropout", type=float, default=0.1, help="LoRA dropout (paper: 0.1)")
+    parser.add_argument("--placeholder_token", type=str, default="sks", help="[V*] token (paper: 'sks')")
+    parser.add_argument("--use_new_token", action="store_true", help="초안 방식: 새 토큰 추가 (예: --placeholder_token '<defect>')")
+    parser.add_argument("--train_ratio", type=float, default=1/3, help="결함 쌍 중 학습 비율 (paper: 1/3, 1.0이면 전부 사용)")
+    parser.add_argument("--split_seed", type=int, default=0, help="train/held-out split seed (inference와 동일하게)")
+    parser.add_argument("--resize_to_target", type=str, default="True", help="모든 이미지를 512로 resize 후 augmentation (True/False)")
+    parser.add_argument("--mixed_precision", type=str, default="no", choices=["no", "fp16", "bf16"],
+                        help="no: fp32 학습, fp16/bf16: autocast")
+
     args = parser.parse_args()
 
     # Helper to convert string "True" to boolean
     args.dilate_mask = args.dilate_mask.lower() == "true"
+    args.resize_to_target = args.resize_to_target.lower() == "true"
     
     # Seed setup
     if args.seed == -1:

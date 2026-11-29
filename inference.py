@@ -78,8 +78,35 @@ def smart_crop_dynamic(image, mask, base_size=512):
     return crop_img, crop_mask
 
 
-def count_available_resources(data_dir, object_class, defect_type):
-    """Counts available good images and reference masks for synthetic generation."""
+def get_generation_mask_files(mask_dir, img_dir, mask_split="heldout", train_ratio=1/3, split_seed=0):
+    """
+    [논문 반영] 생성에 사용할 마스크 파일 목록.
+    - "heldout": 학습에 쓰지 않은 나머지 2/3 결함의 마스크 (논문 Sec. 4)
+    - "train":   학습에 쓴 1/3 결함의 마스크
+    - "all":     mask_dir의 모든 마스크 (초안 동작)
+    split은 data_loader.split_defect_files와 같은 train_ratio/seed를 써야 학습 split과 일치합니다.
+    """
+    from data_loader import split_defect_files, find_mask_path, IMAGE_EXTS
+    all_masks = sorted([f for f in os.listdir(mask_dir) if f.endswith('.png')])
+    if mask_split == "all" or img_dir is None or not os.path.exists(img_dir):
+        return all_masks
+
+    img_files = sorted([f for f in os.listdir(img_dir) if f.endswith(IMAGE_EXTS)])
+    train_files, heldout_files = split_defect_files(img_files, train_ratio, split_seed)
+    selected = heldout_files if mask_split == "heldout" else train_files
+    mask_files = []
+    for f in selected:
+        p = find_mask_path(mask_dir, f)
+        if p is not None:
+            mask_files.append(os.path.basename(p))
+    return sorted(mask_files)
+
+
+def count_available_resources(data_dir, object_class, defect_type, mask_split="all", train_ratio=1/3, split_seed=0):
+    """Counts available good images and reference masks for synthetic generation.
+
+    [논문 반영] mask_split 인자 추가 (기본값 "all"은 초안 동작과 동일). 반환값에 mask_files 추가.
+    """
     # Good images directory
     good_dir = os.path.join(data_dir, object_class, "test", "good")
     num_good_images = len([f for f in os.listdir(good_dir) if f.endswith(('.png', '.jpg', '.jpeg'))]) if os.path.exists(good_dir) else 0
@@ -97,8 +124,15 @@ def count_available_resources(data_dir, object_class, defect_type):
     else:
         num_masks = 0
         mask_dir = None
-    
-    return num_good_images, num_masks, good_dir, mask_dir
+
+    # [논문 반영] held-out split 적용
+    mask_files = []
+    if mask_dir is not None:
+        img_dir = os.path.join(os.path.dirname(os.path.dirname(mask_dir)), "defective", defect_type)
+        mask_files = get_generation_mask_files(mask_dir, img_dir, mask_split, train_ratio, split_seed)
+        num_masks = len(mask_files)
+
+    return num_good_images, num_masks, good_dir, mask_dir, mask_files
 
 
 def calculate_generation_plan(num_good_images, num_masks, target_total=100):
@@ -138,7 +172,10 @@ def inference(args):
     model = DefectFillModel(
         device=device,
         lora_rank=args.lora_rank,
-        lora_alpha=args.lora_alpha
+        lora_alpha=args.lora_alpha,
+        placeholder_token=args.placeholder_token,  # [논문 반영] 학습과 같은 [V*] 토큰
+        use_new_token=args.use_new_token,
+        torch_dtype=dtype
     )
     
     # Ensure VAE is also in FP16 to save VRAM
@@ -306,7 +343,12 @@ def inference(args):
     # Mode A: Dynamic Dataset Generation
     if args.total_images > 0 and args.data_dir and args.defect_type:
         print(f"\n{'='*60}\nDynamic Generation Mode Activated\n{'='*60}")
-        num_good, num_masks, good_dir, mask_dir = count_available_resources(args.data_dir, args.object_class, args.defect_type)
+        # [초안] num_good, num_masks, good_dir, mask_dir = count_available_resources(args.data_dir, args.object_class, args.defect_type)
+        num_good, num_masks, good_dir, mask_dir, split_mask_files = count_available_resources(
+            args.data_dir, args.object_class, args.defect_type,
+            mask_split=args.mask_split, train_ratio=args.train_ratio, split_seed=args.split_seed
+        )
+        print(f"Masks for generation (mask_split={args.mask_split}): {num_masks}")
         
         if num_good == 0 or num_masks == 0:
             print("Error: Missing images or masks.")
@@ -314,7 +356,8 @@ def inference(args):
             
         generation_plan = calculate_generation_plan(num_good, num_masks, args.total_images)
         good_files = sorted([f for f in os.listdir(good_dir) if f.endswith(('.png', '.jpg', '.jpeg'))])
-        mask_files = sorted([f for f in os.listdir(mask_dir) if f.endswith('.png')])
+        # [초안] mask_files = sorted([f for f in os.listdir(mask_dir) if f.endswith('.png')])
+        mask_files = split_mask_files
         
         defect_output_dir = os.path.join(args.output_dir, args.defect_type)
         os.makedirs(defect_output_dir, exist_ok=True)
@@ -351,7 +394,17 @@ def inference(args):
             # Apply Smart Crop
             # This returns a 512x512 patch focused on the defect area
             # (No resizing blur unless defect > 512px)
-            crop_img_np, crop_mask_np = smart_crop_dynamic(image_np, mask_np, base_size=512)
+            if args.smart_crop:
+                # [초안] 결함 주변 512 patch crop (논문에 없는 기능)
+                crop_img_np, crop_mask_np = smart_crop_dynamic(image_np, mask_np, base_size=512)
+            else:
+                # [논문 반영] 정상 이미지와 마스크 전체를 512로 resize
+                # 마스크와 정상 이미지 크기가 다르면 정상 이미지 크기에 맞춤
+                if mask_np.shape[:2] != image_np.shape[:2]:
+                    mask_np = cv2.resize(mask_np, (image_np.shape[1], image_np.shape[0]), interpolation=cv2.INTER_NEAREST)
+                interp = cv2.INTER_AREA if image_np.shape[0] > 512 else cv2.INTER_CUBIC
+                crop_img_np = cv2.resize(image_np, (512, 512), interpolation=interp)
+                crop_mask_np = cv2.resize(mask_np, (512, 512), interpolation=cv2.INTER_NEAREST)
             
             # Convert to Tensor
             
@@ -416,6 +469,15 @@ if __name__ == "__main__":
     parser.add_argument("--dilate_mask", type=str, default="False", help="Whether to dilate masks (True/False)")
     parser.add_argument("--mask_kernel_size", type=int, default=3, help="Size of dilation kernel")
     
+    # [논문 반영] 추가 인자
+    parser.add_argument("--placeholder_token", type=str, default="sks", help="[V*] token (학습과 동일하게)")
+    parser.add_argument("--use_new_token", action="store_true", help="초안 방식 새 토큰 사용 시 (학습과 동일하게)")
+    parser.add_argument("--mask_split", type=str, default="heldout", choices=["heldout", "train", "all"],
+                        help="생성에 쓸 마스크: heldout(논문, 학습에 안 쓴 2/3), train, all(초안)")
+    parser.add_argument("--train_ratio", type=float, default=1/3, help="학습 시 사용한 train_ratio")
+    parser.add_argument("--split_seed", type=int, default=0, help="학습 시 사용한 split_seed")
+    parser.add_argument("--smart_crop", action="store_true", help="초안 방식 smart crop 사용 (기본: 전체 512 resize)")
+
     args = parser.parse_args()
     args.dilate_mask = args.dilate_mask.lower() == "true" # Handle boolean conversion
 

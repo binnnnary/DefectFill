@@ -1,0 +1,120 @@
+# DefectFill 재구현 프로젝트 — Claude 대화 기록
+
+---
+
+## Turn 1 (2026-11-29)
+
+### 사용자
+> 이 프로젝트용 claude.md 파일 만들어줘. 이 프로젝트의 목표는 DefectFill.pdf 논문을 재구현하는 거고, 이 프로젝트에 저장되어 있는 코드들은 우선 초안이야. DefectFill에 나와 있는 implementation details를 바탕으로 코드들을 재구성할 거고, 지금 있는 코드는 참고만 하고 처음부터 내가 다시 짜볼거야. 규칙 말해줄게
+>
+> - 무조건 대답과 대화는 한국말로 진행됨
+> - 프로젝트는 git으로 관리함
+> - 코드는 최대한 삭제 없이 수정하는 방향으로 수정 진행함
+> - claude 와 내가 나눈 대화를 모두 latex 파일에 기록
+
+### Claude
+논문 PDF에서 Implementation Details(Sec. 3, Sec. 4, Appendix A)를 추출하고 기존 초안 코드 구조를 확인한 뒤 다음 파일을 생성했습니다.
+
+- `CLAUDE.md`: 프로젝트 목표, 4가지 작업 규칙, 논문 기준 하이퍼파라미터(SD2 inpainting, LoRA rank 8 / alpha 16 / dropout 0.1, LR UNet 2e-4 / text encoder 4e-5, batch 4, 2000 steps, warmup 100, λ = 0.5/0.2/0.05, α = 0.3, DDIM 50 steps, LFS 8 samples), loss 정의, 저장소 구조 정리.
+- `docs/conversation_log.tex`: 대화 기록용 LaTeX 파일(kotex 사용).
+
+참고: 시스템에 LaTeX 컴파일러가 없어 컴파일 확인은 하지 못함. 기존 README는 논문을 CVPR 2024로 표기하나 PDF 기준 arXiv:2503.13985(2025).
+
+---
+
+## Turn 2 (2026-11-29)
+
+### 사용자
+> log를 Tex말고 md 파일로 작성해줘
+
+### Claude
+대화 기록 형식을 LaTeX에서 Markdown으로 변경했습니다.
+
+- `docs/conversation_log.md` 생성: 기존 Turn 1 내용을 옮기고 이번 턴을 추가.
+- `docs/conversation_log.tex` 삭제 (방금 생성된 미커밋 파일이라 대체).
+- `CLAUDE.md`의 대화 기록 규칙과 저장소 구조를 `.md` 기준으로 수정.
+
+---
+
+## Turn 3 (2026-11-29)
+
+### 사용자
+> 이 프로젝트 구조 설명해주고, 논문이랑 뭐가 다른지 설명해줘
+
+### Claude
+초안 코드(`model.py`, `train.py`, `data_loader.py`, `inference.py`, `utils.py`, `evaluate.py`)를 읽고 논문과 비교했습니다. 파일 변경은 없습니다.
+
+**프로젝트 구조**
+- `model.py`: `DefectFillModel`(SD2 inpainting + LoRA, 9채널 입력 forward, loss 함수, background 보존 생성 루프), `AttentionStoreProcessor`(decoder cross-attention map 저장)
+- `train.py`: 학습 루프. defect branch → object branch 두 번 forward, 세 loss 합산, warmup, 체크포인트
+- `data_loader.py`: `MVTecDefectDataset`. train은 defective 이미지/마스크, test는 good 이미지. RandomScale(1.0~1.125) + RandomCrop 512
+- `inference.py`: 정상 이미지 + 마스크로 8개 샘플 생성 후 masked LPIPS 최대 샘플 선택(LFS). smart crop 포함
+- `utils.py`: 체크포인트 저장/로드, spatial LPIPS 계산
+- `evaluate.py`: KID, IC-LPIPS 평가 / `visualize_results.py`: 결과 시각화
+- `MVTec2/`: concrete/crack(DeepCrack, 400×400), hazelnut/hole(1024×1024), 각 defect 6장, good 6장
+
+**논문과 다른 점 (중요도 순)**
+1. Attention loss에 gradient가 흐르지 않음: attention map을 `.detach().clone()`으로 저장 → L_attn이 학습에 영향 없음
+2. Attention loss를 defect branch(P_def)에서 계산: 논문은 L_obj forward(P_obj)의 cross-attention map 사용
+3. L_def와 L_obj가 서로 다른 ε, t를 사용: 논문은 같은 ε, t, x_t 공유
+4. L_obj의 M'를 랜덤 마스크로 만듦: 논문은 결함 마스크 M으로 M' = M + α(1−M)
+5. [V*] 토큰: 논문은 기존 단어 `sks`, 초안은 새 토큰 `<defect>`를 추가하고 "defect" 임베딩으로 초기화(임베딩은 freeze되어 학습 안 됨)
+6. LoRA dropout 0.1 누락
+7. fp16 가중치 상태로 LoRA 학습(AdamW on fp16) → 수치 불안정 가능
+8. Batch: 2 × grad accumulation 2 (논문 batch 4)
+9. 전처리: 1024 이미지를 512로 resize하지 않고 512 patch를 crop → 전체 객체 맥락 손실
+10. 데이터 split: 논문은 1/3 학습, 나머지 2/3 마스크로 생성. 초안은 학습 마스크를 생성에 재사용
+11. 생성 시 background 교체 timestep이 한 step 어긋남(step 후 latent는 t−1인데 배경은 t로 noise)
+12. IC-LPIPS: 논문 정의(실제 이미지 기준 클러스터링 후 클러스터 내 평균)가 아니라 전체 쌍 평균
+13. 논문에 없는 추가 기능: mask dilation, smart crop, CFG 7.5, LPIPS boundary smoothing, torch.compile 등
+
+---
+
+## Turn 4 (2026-11-29)
+
+### 사용자
+> MVTec2 는 왜 있는 거야?
+
+### Claude
+git 기록(`ca832c3 Added dataset`, 2026-02-13)과 폴더 내용, README를 확인했습니다. 파일 변경은 없습니다.
+
+- 초안 코드가 기대하는 MVTec AD 폴더 구조(`<object>/train/defective/<type>`, `train/defective_masks/<type>`, `test/good`)를 따르는 **소규모 샘플 데이터**입니다. 코드가 돌아가는지 확인하고 README 예시를 재현하기 위한 용도로 보입니다.
+- `hazelnut/hole`: 실제 MVTec AD에서 가져온 결함 6장 + 마스크 6장 + 정상 6장 (1024×1024)
+- `concrete/crack`: MVTec AD에 없는 클래스. 파일명 기준 결함은 **DeepCrack** 데이터셋, 정상은 콘크리트 크랙 분류 데이터셋의 `noncrack` 이미지 (400×400). README의 "concrete crack proof-of-concept"(최종 목표: 주철 결함)용
+- 이름의 "2"는 MVTec AD 2(공식 후속 데이터셋)가 아니라, 원본 MVTec AD를 재구성한 폴더라는 의미로 추정됨
+- 논문 재현 관점: 결함 6장은 부족함(논문은 카테고리당 약 20장 중 1/3 학습, 2/3 마스크로 생성). 평가(KID 등)를 하려면 전체 MVTec AD가 필요
+
+---
+
+## Turn 5 (2026-11-29)
+
+### 사용자
+> 원래 코드를 backup해주고, 원래 코드 복사한 후에 너가 말한 논문이랑 다른 부분을 수정해서 새 코드 만들어줘
+
+### Claude
+원본 초안을 `backup/draft_v0/`에 그대로 복사(`*.py`, `README.md`, `requirements.txt`)하고, 루트의 코드를 논문 기준으로 수정했습니다. 삭제 최소화 규칙에 따라 대체된 초안 코드는 `# [초안]` 주석으로 남기고, 수정 부분은 `# [논문 반영]` 주석을 달았습니다. 초안 동작은 옵션으로 유지했습니다.
+
+| # | 문제 | 수정 | 파일 |
+|---|---|---|---|
+| 1 | attention map `.detach()` → L_attn gradient 없음 | detach 제거, 그래프 유지 | `model.py` |
+| 2 | L_attn을 defect branch에서 계산 | `forward(compute_attention_loss, attention_target_mask)` 추가, object branch에서 결함 마스크 M 대상으로 계산 | `model.py`, `train.py` |
+| 3 | 두 branch가 다른 ε, t 사용 | object branch가 defect branch의 `noise`, `timesteps`, `noisy_latents` 공유 | `train.py` |
+| 4 | M'을 랜덤 마스크로 계산 | `compute_object_loss`에 결함 마스크 `mask_latents` 전달 | `train.py` |
+| 5 | 새 토큰 `<defect>` | 기본값 `sks`(기존 단일 토큰), `--use_new_token`으로 초안 방식 가능 | `model.py`, `train.py`, `inference.py` |
+| 6 | LoRA dropout 없음 | `lora_dropout=0.1` | `model.py` |
+| 7 | fp16 가중치로 학습 | 학습은 fp32 로드, `--mixed_precision no/fp16/bf16` (autocast + GradScaler) | `model.py`, `train.py` |
+| 8 | batch 2 × accum 2 | batch 4, accum 1 | `train.py` |
+| 9 | 큰 이미지를 512 patch crop | 모든 이미지를 512로 resize 후 ×[1.0,1.125] scale + crop (`--resize_to_target`) | `data_loader.py` |
+| 10 | 학습 마스크를 생성에 재사용 | `split_defect_files`(1/3 학습, seed 고정), 생성은 `--mask_split heldout` 기본 | `data_loader.py`, `inference.py` |
+| 11 | 배경 교체 timestep 어긋남 | 다음 timestep으로 배경 diffuse, 마지막은 원본 latent | `model.py` |
+| 12 | IC-LPIPS 정의 다름 | `compute_ic_lpips_clustered` 추가, `--ic_lpips_mode clustered` 기본 | `evaluate.py` |
+| 13 | smart crop | `--smart_crop` 옵션으로만 사용, 기본은 전체 512 resize | `inference.py` |
+
+- attention processor가 매 호출마다 `named_modules()`를 순회하던 것을 등록 시 이름 저장 방식으로 변경 (속도)
+- `CLAUDE.md`에 `backup/` 구조와 수정 표기 규칙 추가
+- 검증: torch가 설치되어 있지 않아 실행 테스트는 못 함. `py_compile` 문법 검사 통과, split 로직은 샘플 데이터로 확인 (hazelnut: 학습 011, 013 / 생성 마스크 006, 010, 012, 014)
+- 미변경: CFG 7.5(논문 미기재), masked MSE 정규화 방식(합/마스크 합, 논문 식은 기댓값으로만 표기), `utils.py`, `visualize_results.py`
+
+---
+
+<!-- === LOG END === -->

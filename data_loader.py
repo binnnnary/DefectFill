@@ -5,9 +5,53 @@ import torch
 import albumentations as A
 from torch.utils.data import Dataset, DataLoader
 from albumentations.pytorch import ToTensorV2
+import random
+
+
+IMAGE_EXTS = ('.png', '.jpg', '.jpeg')
+
+
+def split_defect_files(img_files, train_ratio=1/3, seed=0):
+    """
+    [논문 반영] Sec. 4 Dataset: 결함 image-mask 쌍의 1/3로 학습하고,
+    나머지 2/3의 마스크는 정상 이미지에 적용해 생성(평가)에 사용.
+
+    Args:
+        img_files: 결함 이미지 파일명 리스트
+        train_ratio: 학습에 사용할 비율 (None 또는 >= 1.0 이면 전부 학습용)
+        seed: 분할 고정용 seed (학습/생성에서 같은 값을 써야 split이 일치)
+    Returns:
+        (train_files, heldout_files) - 각각 정렬된 리스트
+    """
+    files = sorted(img_files)
+    if train_ratio is None or train_ratio >= 1.0 or len(files) == 0:
+        return files, []
+    shuffled = files[:]
+    random.Random(seed).shuffle(shuffled)
+    n_train = max(1, int(round(len(files) * train_ratio)))
+    return sorted(shuffled[:n_train]), sorted(shuffled[n_train:])
+
+
+def find_mask_path(mask_dir, img_file):
+    """결함 이미지 파일명에 대응하는 마스크 경로 반환 (`<base>_mask.png` 우선, 없으면 base 포함 파일)"""
+    base_name = os.path.splitext(img_file)[0]
+    mask_path = os.path.join(mask_dir, f"{base_name}_mask.png")
+    if os.path.exists(mask_path):
+        return mask_path
+    possible_masks = sorted([f for f in os.listdir(mask_dir) if base_name in f])
+    return os.path.join(mask_dir, possible_masks[0]) if possible_masks else None
+
 
 class MVTecDefectDataset(Dataset):
-    def __init__(self, root_dir, object_class, split="train", transform=None, defect_type=None, dilate_mask=False, mask_kernel_size=3):
+    def __init__(self, root_dir, object_class, split="train", transform=None, defect_type=None, dilate_mask=False, mask_kernel_size=3,
+                 train_ratio=None, split_seed=0, resize_to_target=True, target_size=512):
+        """
+        [논문 반영 추가 인자]
+            train_ratio: 결함 쌍 중 학습에 쓸 비율 (논문: 1/3). None이면 초안처럼 전부 사용
+            split_seed: split 고정 seed
+            resize_to_target: True면 모든 이미지를 target_size로 resize한 뒤 augmentation
+                              (초안은 작은 이미지만 upscale, 큰 이미지는 512 patch를 crop → 전체 객체 맥락 손실)
+        """
         """
         Args:
             root_dir (str): Directory with MVTec AD dataset
@@ -25,6 +69,10 @@ class MVTecDefectDataset(Dataset):
         self.target_defect_type = defect_type
         self.dilate_mask = dilate_mask
         self.mask_kernel_size = mask_kernel_size
+        self.train_ratio = train_ratio
+        self.split_seed = split_seed
+        self.resize_to_target = resize_to_target
+        self.target_size = target_size
         
         print(f"Initializing Dataset: root_dir={self.root_dir}, object_class={object_class}, split={split}")
         if defect_type:
@@ -92,6 +140,12 @@ class MVTecDefectDataset(Dataset):
                 if os.path.exists(img_dir) and os.path.exists(mask_dir):
                     img_files = sorted([f for f in os.listdir(img_dir) if f.endswith(('.png', '.jpg', '.jpeg'))])
                     print(f"  Found {len(img_files)} image files")
+
+                    # [논문 반영] 1/3 학습 split
+                    if self.train_ratio is not None and self.train_ratio < 1.0:
+                        img_files, heldout_files = split_defect_files(img_files, self.train_ratio, self.split_seed)
+                        print(f"  Split (train_ratio={self.train_ratio:.3f}, seed={self.split_seed}): "
+                              f"{len(img_files)} train / {len(heldout_files)} held-out (생성용 마스크)")
                     
                     matched = 0
                     for img_file in img_files:
@@ -171,10 +225,18 @@ class MVTecDefectDataset(Dataset):
         
         # --- NEW CODE START: SMART RESIZING ---
         h, w = image.shape[:2]
-        target_size = 512
-        
+        target_size = self.target_size
+
+        # [논문 반영] 모든 이미지를 target_size로 resize (이후 x[1.0, 1.125] scale + 원래 크기로 crop)
+        if self.resize_to_target:
+            if (h, w) != (target_size, target_size):
+                interp = cv2.INTER_AREA if (h > target_size or w > target_size) else cv2.INTER_CUBIC
+                image = cv2.resize(image, (target_size, target_size), interpolation=interp)
+                mask = cv2.resize(mask, (target_size, target_size), interpolation=cv2.INTER_NEAREST)
+
+        # [초안] smart resizing (resize_to_target=False일 때만 사용)
         # Case 1: Image is too small (e.g., 400x400) -> Upscale it
-        if h < target_size or w < target_size:
+        elif h < target_size or w < target_size:
             # Use INTER_CUBIC to keep lines as sharp as possible
             image = cv2.resize(image, (target_size, target_size), interpolation=cv2.INTER_CUBIC)
             if mask is not None:
@@ -206,8 +268,12 @@ class MVTecDefectDataset(Dataset):
             'object_class': self.object_class
         }
 
-def get_data_loaders(root_dir, object_class, batch_size=4, defect_type=None, dilate_mask=False, mask_kernel_size=3):
-    """Creates training and testing DataLoaders with preprocessing pipelines"""
+def get_data_loaders(root_dir, object_class, batch_size=4, defect_type=None, dilate_mask=False, mask_kernel_size=3,
+                     train_ratio=1/3, split_seed=0, resize_to_target=True):
+    """Creates training and testing DataLoaders with preprocessing pipelines
+
+    [논문 반영] train_ratio=1/3 (Sec. 4), resize_to_target=True
+    """
     
     # Training pipeline: Includes random scaling for better generalization
     train_transform = A.Compose([
@@ -231,9 +297,12 @@ def get_data_loaders(root_dir, object_class, batch_size=4, defect_type=None, dil
         transform=train_transform,
         defect_type=defect_type,
         dilate_mask=dilate_mask,
-        mask_kernel_size=mask_kernel_size
+        mask_kernel_size=mask_kernel_size,
+        train_ratio=train_ratio,
+        split_seed=split_seed,
+        resize_to_target=resize_to_target
     )
-    
+
     test_dataset = MVTecDefectDataset(
         root_dir=root_dir,
         object_class=object_class,

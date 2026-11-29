@@ -225,6 +225,54 @@ class ICLPIPSEvaluator:
         
         return np.mean(lpips_scores), np.std(lpips_scores)
 
+    @torch.no_grad()
+    def compute_ic_lpips_clustered(self, generated_images, real_images, max_pairs_per_cluster=1000):
+        """
+        [논문 반영] IC-LPIPS (Ojha et al., CVPR 2021; DefectFill 논문 ref. [23])
+        1. 각 생성 이미지를 LPIPS가 가장 가까운 실제(학습) 결함 이미지의 클러스터에 할당
+        2. 각 클러스터 내부 생성 이미지 쌍들의 평균 LPIPS 계산
+        3. 클러스터별 값을 평균 (생성 이미지가 2장 미만인 클러스터는 제외)
+
+        초안의 compute_ic_lpips()는 1~3 없이 전체 생성 이미지 쌍의 평균이라 정의와 다름.
+        """
+        if len(generated_images) < 2 or len(real_images) == 0:
+            print("Warning: Insufficient images to calculate clustered IC-LPIPS")
+            return float('nan'), float('nan')
+
+        gen_tensors = [self._load_image(img) for img in tqdm(generated_images, desc="Loading generated")]
+        real_tensors = [self._load_image(img) for img in tqdm(real_images, desc="Loading real")]
+
+        # 1. 클러스터 할당: 가장 가까운(LPIPS 최소) 실제 이미지
+        clusters = {j: [] for j in range(len(real_tensors))}
+        for i, g in enumerate(tqdm(gen_tensors, desc="Assigning clusters")):
+            g_batch = g.unsqueeze(0).expand(len(real_tensors), -1, -1, -1)
+            r_batch = torch.stack(real_tensors, dim=0)
+            dists = self.lpips_net(g_batch, r_batch).view(-1)
+            clusters[int(dists.argmin().item())].append(i)
+
+        # 2. 클러스터 내부 평균 pairwise LPIPS
+        cluster_scores = []
+        for j, members in clusters.items():
+            if len(members) < 2:
+                continue
+            pairs = list(combinations(members, 2))
+            if len(pairs) > max_pairs_per_cluster:
+                idx = np.random.choice(len(pairs), max_pairs_per_cluster, replace=False)
+                pairs = [pairs[k] for k in idx]
+            scores = []
+            for k in range(0, len(pairs), 32):
+                bp = pairs[k:k + 32]
+                a = torch.stack([gen_tensors[p[0]] for p in bp], dim=0)
+                b = torch.stack([gen_tensors[p[1]] for p in bp], dim=0)
+                scores.extend(self.lpips_net(a, b).view(-1).cpu().tolist())
+            cluster_scores.append(float(np.mean(scores)))
+
+        print(f"  Clusters used: {len(cluster_scores)} / {len(real_tensors)}")
+        if not cluster_scores:
+            return float('nan'), float('nan')
+        # 3. 클러스터 평균
+        return float(np.mean(cluster_scores)), float(np.std(cluster_scores))
+
 
 def collect_generated_images(directory):
     """Collects only files ending with *_generated.png."""
@@ -275,7 +323,14 @@ def evaluate(args):
         print("  Warning: Insufficient images to calculate KID")
     
     print("\nCalculating IC-LPIPS (Diversity Assessment)...")
-    if len(gen_images_all) >= 2:
+    if len(gen_images_all) >= 2 and args.ic_lpips_mode == "clustered":
+        # [논문 반영] 실제 결함 이미지 기준 클러스터링 IC-LPIPS
+        ic_lpips_mean, ic_lpips_std = ic_lpips_evaluator.compute_ic_lpips_clustered(
+            gen_images_all, real_images_all
+        )
+        print(f"  IC-LPIPS (clustered): {ic_lpips_mean:.6f} ± {ic_lpips_std:.6f} (Higher is better)")
+    elif len(gen_images_all) >= 2:
+        # [초안] 전체 생성 이미지 쌍 평균
         ic_lpips_mean, ic_lpips_std = ic_lpips_evaluator.compute_ic_lpips(
             gen_images_all,
             max_pairs=min(1000, len(gen_images_all) * (len(gen_images_all) - 1) // 2)
@@ -312,6 +367,8 @@ if __name__ == "__main__":
     parser.add_argument("--class_name", type=str, required=True, help="Class name")
     parser.add_argument("--config_name", type=str, required=True, help="Config name")
     parser.add_argument("--category_type", type=str, default="unknown", choices=["object", "texture", "unknown"])
+    parser.add_argument("--ic_lpips_mode", type=str, default="clustered", choices=["clustered", "pairwise"],
+                        help="clustered: 논문 정의(실제 이미지 기준 클러스터), pairwise: 초안 방식")
     
     args = parser.parse_args()
     evaluate(args)

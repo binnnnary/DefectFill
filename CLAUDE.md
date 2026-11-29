@@ -81,6 +81,22 @@ MVTec2/                 # 데이터 (concrete, hazelnut)
 step_200/, triplet_results/  # 초안 코드의 생성 결과물
 ```
 
+## 실행 환경 (uv)
+- 프로젝트 전용 환경: `DefectFill/.venv` (`pyproject.toml` + `uv.lock`, Python 3.12, torch 2.7.1+cu128 — Blackwell GPU용 CUDA 12.8 빌드)
+- **주의**: `~/.bashrc`에 `UV_PROJECT_ENVIRONMENT=$HOME/.venv_anomaly_editor`가 설정되어 있어, 그냥 `uv sync`/`uv run`을 하면 **다른 프로젝트 환경을 덮어씀**. 반드시 경로를 명시:
+  ```bash
+  UV_PROJECT_ENVIRONMENT=$PWD/.venv uv sync
+  UV_PROJECT_ENVIRONMENT=$PWD/.venv uv add <패키지>
+  ```
+- 실행은 `.venv/bin/python train.py ...` 처럼 venv의 python을 직접 사용
+
+## 데이터 / 학습
+- 학습 데이터: `~/Data/FLUX_mvtec7/` (`--data_layout flux_mvtec7`)
+  - `<obj>/train/<type>/`: 이미 1/3로 split된 학습용 결함 이미지, `<obj>/train/good/`: 정상 이미지
+  - `<obj>/ground_truth/<type>/<name>_mask.png`: 전체 결함 마스크 (학습 이미지에 없는 것 = 생성용 2/3)
+  - 15개 객체, 73개 결함 카테고리
+- 전체 학습: `bash scripts/train_all_mvtec.sh <GPU_ID>` → `outputs/flux_mvtec7/<obj>/<type>/` (완료된 카테고리는 건너뜀, 진행 상황은 `outputs/flux_mvtec7/summary.log`)
+
 ## 코드 수정 표기 규칙
 - 논문에 맞춰 바꾼 부분은 `# [논문 반영]` 주석, 대체된 초안 코드는 삭제하지 않고 `# [초안]` 주석으로 남깁니다.
 - 초안 동작은 가능한 한 옵션으로 남겨둡니다 (예: `--use_new_token`, `--smart_crop`, `--mask_split all`, `--train_ratio 1.0`, `--ic_lpips_mode pairwise`).

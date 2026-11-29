@@ -74,7 +74,8 @@ def train(args):
         "train_ratio": args.train_ratio,
         "split_seed": args.split_seed,
         "resize_to_target": args.resize_to_target,
-        "mixed_precision": args.mixed_precision
+        "mixed_precision": args.mixed_precision,
+        "data_layout": args.data_layout
     }
     config_path = os.path.join(args.output_dir, "train_config.json")
     with open(config_path, "w") as f:
@@ -94,7 +95,9 @@ def train(args):
         mask_kernel_size=args.mask_kernel_size,
         train_ratio=args.train_ratio,
         split_seed=args.split_seed,
-        resize_to_target=args.resize_to_target
+        resize_to_target=args.resize_to_target,
+        layout=args.data_layout,
+        num_workers=args.num_workers
     )
 
     # [논문 반영] 학습 가중치는 float32로 로드 (초안: fp16 가중치 그대로 AdamW 학습 → 수치 불안정)
@@ -102,7 +105,7 @@ def train(args):
     weight_dtype = torch.float32
     use_autocast = args.mixed_precision != "no" and device.type == "cuda"
     autocast_dtype = torch.bfloat16 if args.mixed_precision == "bf16" else torch.float16
-    scaler = torch.cuda.amp.GradScaler(enabled=(args.mixed_precision == "fp16" and device.type == "cuda"))
+    scaler = torch.amp.GradScaler("cuda", enabled=(args.mixed_precision == "fp16" and device.type == "cuda"))
 
     # Initialize model
     model = DefectFillModel(
@@ -270,7 +273,9 @@ def train(args):
                     mask[y:y+rect_h, x:x+rect_w] = 1.0
             
             # Prompts linking object class with the defect token
-            obj_prompts = [f"A {obj_class} with {model.placeholder_token}" for obj_class in object_classes]
+            # [초안] obj_prompts = [f"A {obj_class} with {model.placeholder_token}" for obj_class in object_classes]
+            # 객체 이름의 "_"는 공백으로 (예: metal_nut → "A metal nut with sks")
+            obj_prompts = [f"A {obj_class.replace('_', ' ')} with {model.placeholder_token}" for obj_class in object_classes]
             obj_text_embeddings = model.get_text_embeddings(obj_prompts, enable_grad=True)
             
             # Forward pass for Object Branch
@@ -399,6 +404,9 @@ if __name__ == "__main__":
     parser.add_argument("--train_ratio", type=float, default=1/3, help="결함 쌍 중 학습 비율 (paper: 1/3, 1.0이면 전부 사용)")
     parser.add_argument("--split_seed", type=int, default=0, help="train/held-out split seed (inference와 동일하게)")
     parser.add_argument("--resize_to_target", type=str, default="True", help="모든 이미지를 512로 resize 후 augmentation (True/False)")
+    parser.add_argument("--data_layout", type=str, default="default", choices=["default", "flux_mvtec7"],
+                        help="데이터 폴더 구조 (data_loader.MVTecDefectDataset 참고)")
+    parser.add_argument("--num_workers", type=int, default=4)
     parser.add_argument("--mixed_precision", type=str, default="no", choices=["no", "fp16", "bf16"],
                         help="no: fp32 학습, fp16/bf16: autocast")
 

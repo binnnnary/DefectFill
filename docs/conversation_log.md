@@ -180,4 +180,22 @@ git 기록(`ca832c3 Added dataset`, 2026-02-13)과 폴더 내용, README를 확�
 
 ---
 
+## Turn 10 (2026-12-01)
+
+### 사용자
+> 종류별로 1000장씩이야
+
+> 아니 병렬 말고, 순차적으로 생성해야 해.
+
+### Claude
+- 확인 시점에 이전 실행(객체당 1000장 분배)은 17:50에 모두 완료된 상태였음 (총 3,000장).
+- `scripts/generate_objects.sh` 수정 (기존 동작은 옵션으로 유지):
+  - `SPLIT_MODE=per_type`: TOTAL을 결함 종류별 장수로 사용 (기본 `per_object`는 기존 분배 방식)
+  - `PARALLEL=0`(기본): 객체를 순차 실행 (bottle 전 종류 → hazelnut → zipper), `PARALLEL=1`은 기존 병렬 동작
+- 병렬로 잠깐 재시작했던 실행을 중지하고(불완전 출력 없음 확인), `SPLIT_MODE=per_type PARALLEL=0 bash scripts/generate_objects.sh 1 1000 bottle hazelnut zipper`로 재시작.
+- 생성 계획과 seed가 output_idx 기준으로 결정적이므로 `--skip_existing`으로 기존 3,000장은 그대로 쓰고 이어서 생성 (예: bottle/broken_large는 0334부터).
+- 남은 양 약 11,000장, 단일 프로세스 약 14 s/장 → 예상 약 43시간.
+
+---
+
 <!-- === LOG END === -->

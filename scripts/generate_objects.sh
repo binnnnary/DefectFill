@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # 객체별로 총 N장의 결함 이미지를 생성 (결함 종류 수로 균등 분배, 나머지는 앞 종류부터 1장씩)
-# 각 객체는 별도 프로세스로 병렬 실행, 결함 종류는 객체 내에서 순차 실행
+# 기본은 객체·결함 종류 모두 순차 실행 (PARALLEL=1이면 객체별 병렬)
 # 학습이 아직 안 끝난 카테고리는 checkpoint_final.pt가 생길 때까지 대기
-# 사용법: bash scripts/generate_objects.sh <GPU_ID> <TOTAL_PER_OBJECT> <obj1> [obj2 ...]
+# 사용법: bash scripts/generate_objects.sh <GPU_ID> <TOTAL> <obj1> [obj2 ...]
+#   SPLIT_MODE=per_object (기본): TOTAL을 객체 전체 장수로 보고 결함 종류 수로 분배
+#   SPLIT_MODE=per_type         : TOTAL을 결함 종류별 장수로 사용 (종류마다 TOTAL장)
+#   PARALLEL=0 (기본): 객체를 순차 실행 (obj1의 모든 종류 → obj2 → ...)
+#   PARALLEL=1        : 객체별로 별도 프로세스 병렬 실행 (초안 동작)
+#   --skip_existing + 결정적 생성 계획/seed 덕분에 TOTAL을 늘려 재실행하면 기존 출력은 유지하고 이어서 생성
 set -u
 
 GPU_ID="$1"; TOTAL="$2"; shift 2
@@ -14,6 +19,8 @@ CKPT_ROOT="${CKPT_ROOT:-$PROJECT_DIR/outputs/flux_mvtec7}"
 OUT_ROOT="${OUT_ROOT:-$PROJECT_DIR/outputs/generated/flux_mvtec7}"
 mkdir -p "$OUT_ROOT"
 SUMMARY="$OUT_ROOT/summary.log"
+SPLIT_MODE="${SPLIT_MODE:-per_object}"
+PARALLEL="${PARALLEL:-0}"
 
 gen_object() {
     local obj="$1"
@@ -28,6 +35,7 @@ gen_object() {
     for t in "${types[@]}"; do
         local cnt=$base
         [ $i -lt $rem ] && cnt=$(( base + 1 ))
+        [ "$SPLIT_MODE" = "per_type" ] && cnt=$TOTAL
         i=$(( i + 1 ))
         local ckpt="$CKPT_ROOT/$obj/$t/checkpoints/checkpoint_final.pt"
         while [ ! -f "$ckpt" ]; do sleep 60; done
@@ -53,9 +61,13 @@ gen_object() {
     done
 }
 
-echo "[$(date '+%F %T')] start: GPU=$GPU_ID TOTAL=$TOTAL OBJECTS=${OBJECTS[*]}" >> "$SUMMARY"
+echo "[$(date '+%F %T')] start: GPU=$GPU_ID TOTAL=$TOTAL SPLIT_MODE=$SPLIT_MODE PARALLEL=$PARALLEL OBJECTS=${OBJECTS[*]}" >> "$SUMMARY"
 for obj in "${OBJECTS[@]}"; do
-    gen_object "$obj" &
+    if [ "$PARALLEL" = "1" ]; then
+        gen_object "$obj" &
+    else
+        gen_object "$obj"
+    fi
 done
 wait
 echo "[$(date '+%F %T')] all done" >> "$SUMMARY"

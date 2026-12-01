@@ -102,11 +102,55 @@ def get_generation_mask_files(mask_dir, img_dir, mask_split="heldout", train_rat
     return sorted(mask_files)
 
 
-def count_available_resources(data_dir, object_class, defect_type, mask_split="all", train_ratio=1/3, split_seed=0):
+def get_flux_mvtec7_resources(data_dir, object_class, defect_type, mask_split="heldout"):
+    """
+    layout="flux_mvtec7" 용 생성 자원.
+      정상 이미지: <obj>/train/good
+      마스크:      <obj>/ground_truth/<type>/*_mask.png (전체)
+      학습 이미지: <obj>/train/<type> (이미 1/3 split됨)
+    mask_split:
+      "heldout" - 학습 이미지에 대응하지 않는 마스크 (= 나머지 2/3, 논문 Sec. 4)
+      "train"   - 학습 이미지에 대응하는 마스크
+      "all"     - 전체 마스크
+    """
+    from data_loader import find_mask_path, IMAGE_EXTS
+    good_dir = os.path.join(data_dir, object_class, "train", "good")
+    mask_dir = os.path.join(data_dir, object_class, "ground_truth", defect_type)
+    img_dir = os.path.join(data_dir, object_class, "train", defect_type)
+
+    num_good_images = len([f for f in os.listdir(good_dir) if f.endswith(IMAGE_EXTS)]) if os.path.exists(good_dir) else 0
+    if not os.path.exists(mask_dir):
+        return num_good_images, 0, good_dir, None, []
+
+    all_masks = sorted([f for f in os.listdir(mask_dir) if f.endswith('.png')])
+    train_imgs = sorted([f for f in os.listdir(img_dir) if f.endswith(IMAGE_EXTS)]) if os.path.exists(img_dir) else []
+    train_masks = set()
+    for f in train_imgs:
+        p = find_mask_path(mask_dir, f)
+        if p is not None:
+            train_masks.add(os.path.basename(p))
+
+    if mask_split == "heldout":
+        mask_files = [m for m in all_masks if m not in train_masks]
+    elif mask_split == "train":
+        mask_files = [m for m in all_masks if m in train_masks]
+    else:
+        mask_files = all_masks
+    print(f"[flux_mvtec7] {object_class}/{defect_type}: masks total={len(all_masks)}, "
+          f"train={len(train_masks)}, selected({mask_split})={len(mask_files)}, good={num_good_images}")
+    return num_good_images, len(mask_files), good_dir, mask_dir, mask_files
+
+
+def count_available_resources(data_dir, object_class, defect_type, mask_split="all", train_ratio=1/3, split_seed=0,
+                              layout="default"):
     """Counts available good images and reference masks for synthetic generation.
 
     [논문 반영] mask_split 인자 추가 (기본값 "all"은 초안 동작과 동일). 반환값에 mask_files 추가.
+    layout="flux_mvtec7"이면 get_flux_mvtec7_resources 사용.
     """
+    if layout == "flux_mvtec7":
+        return get_flux_mvtec7_resources(data_dir, object_class, defect_type, mask_split)
+
     # Good images directory
     good_dir = os.path.join(data_dir, object_class, "test", "good")
     num_good_images = len([f for f in os.listdir(good_dir) if f.endswith(('.png', '.jpg', '.jpeg'))]) if os.path.exists(good_dir) else 0
@@ -254,12 +298,14 @@ def inference(args):
 
     def fixed_inference_batch(model, clean_image, mask, object_class, defect_type, 
                               num_samples=8, steps=50, guidance_scale=7.5, 
-                              batch_size=4):
+                              batch_size=4, seed_offset=0):
         """
         Performs inference using the custom model.generate() method.
         Ensures consistency between training and inference phases.
         """
-        prompt = f"A {object_class} with {model.placeholder_token}"
+        # [초안] prompt = f"A {object_class} with {model.placeholder_token}"
+        # 학습과 동일하게 객체 이름의 "_"는 공백으로 (예: metal_nut → "A metal nut with sks")
+        prompt = f"A {object_class.replace('_', ' ')} with {model.placeholder_token}"
         
         print(f"Using prompt: '{prompt}'")
         print(f"Generating {num_samples} samples (batch_size={batch_size}, steps={steps})")
@@ -281,7 +327,10 @@ def inference(args):
             batch_mask = mask.repeat(current_batch_size, 1, 1, 1)
             
             # Use deterministic seed per sample for reproducibility
-            generator = torch.Generator(device=device).manual_seed(start_idx)
+            # [초안] generator = torch.Generator(device=device).manual_seed(start_idx)
+            # → 모든 출력 이미지가 같은 seed(0, 4)를 써서 초기 noise가 동일 → 다양성 저하
+            # 출력 이미지마다 다른 seed 사용 (seed_offset = seed + output_idx * num_samples)
+            generator = torch.Generator(device=device).manual_seed(seed_offset + start_idx)
             
             # Consistent with training: 9-channel input + CFG + iterative bg preservation
             batch_samples = model.generate(
@@ -346,7 +395,8 @@ def inference(args):
         # [초안] num_good, num_masks, good_dir, mask_dir = count_available_resources(args.data_dir, args.object_class, args.defect_type)
         num_good, num_masks, good_dir, mask_dir, split_mask_files = count_available_resources(
             args.data_dir, args.object_class, args.defect_type,
-            mask_split=args.mask_split, train_ratio=args.train_ratio, split_seed=args.split_seed
+            mask_split=args.mask_split, train_ratio=args.train_ratio, split_seed=args.split_seed,
+            layout=args.data_layout
         )
         print(f"Masks for generation (mask_split={args.mask_split}): {num_masks}")
         
@@ -367,6 +417,11 @@ def inference(args):
             mask_path = os.path.join(mask_dir, mask_files[mask_idx])
             
             print(f"\n[{output_idx+1}/{len(generation_plan)}] Processing: {good_files[good_idx]}")
+            
+            # 이어서 생성: 이미 결과가 있으면 건너뜀
+            output_path = os.path.join(defect_output_dir, f"{output_idx:04d}_generated.png")
+            if args.skip_existing and os.path.exists(output_path):
+                continue
             
             # --- SMART CROP LOGIC START ---
             
@@ -416,12 +471,14 @@ def inference(args):
             
             # Mask: [0, 255] -> [0.0, 1.0]
             mask_tensor = transforms.ToTensor()(crop_mask_np).unsqueeze(0).to(device, dtype=dtype)
+            mask_tensor = (mask_tensor > 0.5).to(dtype)  # 이진 마스크 보장
             
             
             with torch.no_grad():
                 defect_img, lpips_score = fixed_inference_batch(
                     model, img_tensor, mask_tensor, args.object_class, args.defect_type, 
-                    num_samples=args.num_samples, steps=args.steps, guidance_scale=args.guidance_scale, batch_size=batch_size
+                    num_samples=args.num_samples, steps=args.steps, guidance_scale=args.guidance_scale, batch_size=batch_size,
+                    seed_offset=args.seed + output_idx * args.num_samples
                 )
             
             # Save generated image
@@ -434,18 +491,20 @@ def inference(args):
             save_image((img_tensor.float() + 1) / 2, os.path.join(defect_output_dir, f"{output_idx:04d}_original.png"))
             
             inference_log["results"].append({
-                "output_idx": output_idx, "input_image": good_path, "lpips_score": lpips_score
+                "output_idx": output_idx, "input_image": good_path, "mask": mask_path, "lpips_score": lpips_score
             })
             
             if output_idx % 10 == 0: torch.cuda.empty_cache()
 
     # Mode B: Process Existing Directories/Files (Traditional Inference)
-    elif args.image_dir or args.image_path:
+    elif getattr(args, "image_dir", None) or args.image_path:
         # Implementation similar to above but iterates through provided paths
         pass 
 
     # Save Log
-    log_path = os.path.join(args.output_dir, "inference_log.json")
+    # [초안] log_path = os.path.join(args.output_dir, "inference_log.json")  → 결함 종류별로 덮어써짐
+    log_name = f"inference_log_{args.defect_type}.json" if args.defect_type else "inference_log.json"
+    log_path = os.path.join(args.output_dir, log_name)
     with open(log_path, "w") as f:
         json.dump(inference_log, f, indent=4)
     print(f"\nInference log saved to: {log_path}")
@@ -476,6 +535,9 @@ if __name__ == "__main__":
                         help="생성에 쓸 마스크: heldout(논문, 학습에 안 쓴 2/3), train, all(초안)")
     parser.add_argument("--train_ratio", type=float, default=1/3, help="학습 시 사용한 train_ratio")
     parser.add_argument("--split_seed", type=int, default=0, help="학습 시 사용한 split_seed")
+    parser.add_argument("--data_layout", type=str, default="default", choices=["default", "flux_mvtec7"])
+    parser.add_argument("--seed", type=int, default=0, help="생성 seed 기준값")
+    parser.add_argument("--skip_existing", action="store_true", help="이미 생성된 출력은 건너뜀 (이어서 생성)")
     parser.add_argument("--smart_crop", action="store_true", help="초안 방식 smart crop 사용 (기본: 전체 512 resize)")
 
     args = parser.parse_args()

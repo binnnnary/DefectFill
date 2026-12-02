@@ -198,4 +198,38 @@ git 기록(`ca832c3 Added dataset`, 2026-02-13)과 폴더 내용, README를 확�
 
 ---
 
+## Turn 11 (2026-12-02)
+
+### 사용자
+> DefectFill 논문에서 evaluation 방식 anomaly diffusion 따랐다는 말 있는지 확인해줘
+
+### Claude
+- `DefectFill.pdf`를 텍스트로 추출해서 확인함.
+- 명시적 언급은 Sec. 4.2 한 곳: "Following the experimental setup of AnomalyDiffusion [14], we use ResNet-34 [11] for classification and UNet [25] for localization."
+  - 다운스트림 평가(분류 ResNet-34 / localization UNet)만 AnomalyDiffusion 셋업을 따른다고 씀. 카테고리별 1,000장을 생성해 학습하고, 테스트는 나머지 2/3로 진행.
+- 생성 품질 평가(KID, IC-LPIPS, 1/3 학습·2/3 마스크 생성, 학습 제외 결함 이미지로 KID 계산)는 AnomalyDiffusion을 따랐다는 문장이 없음.
+- Table 1의 AnoDiff‡는 AnomalyDiffusion 공식 페이지의 생성 데이터셋으로 측정한 값이고, AnoDiff*는 AnomalyDiffusion 논문에 보고된 수치.
+- 정상 이미지와 마스크를 AnomalyDiffusion과 같게 쓴 것은 Fig. 5 정성 비교에 대한 설명임.
+
+---
+
+## Turn 12 (2026-12-02)
+
+### 사용자
+> 1000장씩 생성된 이미지로 ~/Drive/anomalydiffusion/ 에 있는 train_loc, test_loc, train_clf, test_clf 코드로 evaluation 해줘. gpu 1 사용하면 되는데, 아마 anomaly diffusion에 있는 코드랑 폴더 형태가 안 맞을 거라서, 파싱하는 코드를 짜야 할 거야. 정량평가 대성 10개 객체가 뭔지도 알려줘.
+
+### Claude
+- 생성 완료 확인: bottle 3종, hazelnut 4종, zipper 7종 모두 1000장 (12/02 18:33 완료).
+- AnomalyDiffusion 평가 코드 구조 확인 (`~/Drive/anomalydiffusion`, 수정하지 않음):
+  - 학습: `<generated_data_path>/<obj>/<type>/{image,mask}/` (sorted 순으로 짝, 종류별 앞 500장만 사용 — 코드의 `min(..., 500)`), 정상 이미지는 `<mvtec_path>/<obj>/train/good`
+  - 테스트: `<mvtec_path>/<obj>/test/<type>/`에서 파일 번호순 앞 `len//3` 제외한 나머지 2/3 + good 전체, GT는 `ground_truth/<type>/NNN_mask.png`
+  - FLUX_mvtec7의 학습 split(`train/<type>`)이 정확히 MVTec test의 앞 `len//3` 장과 일치함을 14개 종류 모두 확인 → 학습/테스트 누수 없음
+- 추가 파일:
+  - `scripts/prepare_anodiff_eval.py`: 생성 결과를 `outputs/anodiff_format/flux_mvtec7/<obj>/<type>/{image,mask,ori}/NNNN.png` symlink로 변환 (로그 파일 등 폴더 외 항목 제외, MVTec test 결함 종류와 일치 검사)
+  - `scripts/eval_anodiff.sh <GPU> <objs...>`: 객체 순차로 loc train(UNet, 200 epoch) → loc test → clf train(ResNet-34, 30 epoch) → clf test. 환경은 `~/.venv_anomaly_editor`(기존 평가에 쓰던 환경). 결과 `outputs/anodiff_eval/flux_mvtec7/`
+- 실행: `bash scripts/eval_anodiff.sh 1 bottle hazelnut zipper` (GPU 1, 백그라운드)
+- 논문 정량평가 대상 10개 객체(Table 1): bottle, capsule, carpet, hazelnut, leather, pill, tile, toothbrush, wood, zipper (제외: cable, grid, metal_nut, screw, transistor)
+
+---
+
 <!-- === LOG END === -->

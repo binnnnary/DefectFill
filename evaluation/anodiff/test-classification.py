@@ -99,6 +99,9 @@ if __name__=="__main__":
     )
     parser.add_argument('--checkpoint_path', default='checkpoints/classification', type=str)
 
+    parser.add_argument('--max_per_class', type=int, default=1000,
+                        help='[DefectFill] 결함 종류별 학습에 사용할 생성 이미지 수 (원본 코드는 500 고정)')
+
     args = parser.parse_args()
 
     obj_batch =  [

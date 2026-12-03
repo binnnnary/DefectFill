@@ -130,7 +130,10 @@ class MVTec_Anomaly_Detection(Dataset):
                                  key=lambda f: int(os.path.splitext(f)[0]) if os.path.splitext(f)[0].isdigit() else f)
             mask_files = sorted([f for f in os.listdir(mask_dir) if os.path.splitext(f)[1].lower() in _EXTS],
                                  key=lambda f: int(os.path.splitext(f)[0]) if os.path.splitext(f)[0].isdigit() else f)
-            for i in range(min(len(mask_files), 500)):
+            # [원본] for i in range(min(len(mask_files), 500)):
+            # [DefectFill] 종류별 사용 장수를 --max_per_class로 지정 (기본 1000, 원본은 500)
+            max_per_class = getattr(args, 'max_per_class', 500)
+            for i in range(min(len(mask_files), len(img_files), max_per_class)):
                 img_path.append(os.path.join(img_dir,  img_files[i]))
                 mask_path.append(os.path.join(mask_dir, mask_files[i]))
             self.img_paths.append(img_path.copy())
@@ -142,6 +145,10 @@ class MVTec_Anomaly_Detection(Dataset):
             transforms.Resize([256,256])
         ])
         self.augment = getattr(args, 'augment', 'none')
+        # [DefectFill] epoch 길이(length=500)가 고정이라 원본의 idx % len 방식은 0~length-1번 이미지만 사용함.
+        #   'random': 결함 이미지 인덱스를 클래스 내에서 균등 랜덤 선택 (전체 이미지 사용, epoch 길이/학습량은 원본과 동일)
+        #   'idx'   : 원본 동작
+        self.gen_index = getattr(args, 'gen_index', 'idx')
         self.length=length
         if self.length is None:
             self.length=len(self.good_files)
@@ -159,9 +166,15 @@ class MVTec_Anomaly_Detection(Dataset):
                 sample['source']=image
         else:
             anomaly_id=random.randint(0,self.anomaly_num-1)
-            img_path=self.img_paths[anomaly_id][idx% len(self.mask_paths[anomaly_id])]
+            # [원본] img_path=self.img_paths[anomaly_id][idx% len(self.mask_paths[anomaly_id])]
+            # [원본] mask_path = self.mask_paths[anomaly_id][idx % len(self.mask_paths[anomaly_id])]
+            if self.gen_index == 'random':
+                gen_idx = random.randint(0, len(self.mask_paths[anomaly_id]) - 1)
+            else:
+                gen_idx = idx % len(self.mask_paths[anomaly_id])
+            img_path=self.img_paths[anomaly_id][gen_idx]
             image = self.loader(Image.open(img_path).convert('RGB'))
-            mask_path = self.mask_paths[anomaly_id][idx % len(self.mask_paths[anomaly_id])]
+            mask_path = self.mask_paths[anomaly_id][gen_idx]
             mask = self.loader(Image.open(mask_path).convert('L'))
             mask=(mask>0.5).float()
             image, mask = apply_augment(image, mask, self.augment)
@@ -173,7 +186,7 @@ class MVTec_Anomaly_Detection(Dataset):
                 has_anomaly = np.array([1], dtype=np.float32)
             sample = {'image': image, 'has_anomaly': has_anomaly, 'mask': mask, 'anomay_id': anomaly_id}
             if self.recon:
-                img_path = self.img_paths[anomaly_id][idx % len(self.mask_paths[anomaly_id])]
+                img_path = self.img_paths[anomaly_id][gen_idx]  # [원본] [idx % len(self.mask_paths[anomaly_id])]
                 img_path=img_path.replace('image','recon')
                 ori_image = self.loader(Image.open(img_path).convert('RGB'))
                 sample['source']=ori_image
@@ -194,7 +207,8 @@ class MVTec_classification_train(Dataset):
                 [f for f in os.listdir(img_dir) if os.path.splitext(f)[1].lower() in _EXTS],
                 key=lambda f: int(os.path.splitext(f)[0]) if os.path.splitext(f)[0].isdigit() else f
             )
-            n = min(len(os.listdir(mask_dir)), 500, len(img_files))
+            # [원본] n = min(len(os.listdir(mask_dir)), 500, len(img_files))
+            n = min(len(os.listdir(mask_dir)), getattr(args, 'max_per_class', 500), len(img_files))  # [DefectFill]
             for i in range(n):
                 self.img_paths.append(os.path.join(img_dir, img_files[i]))
                 self.labels.append(idx)

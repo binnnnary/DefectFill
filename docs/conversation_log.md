@@ -232,4 +232,27 @@ git 기록(`ca832c3 Added dataset`, 2026-02-13)과 폴더 내용, README를 확�
 
 ---
 
+## Turn 13 (2026-12-03)
+
+### 사용자
+> 그러면 anomalydiffusion에서 eval 코드 복사해와서, 1000장 학습으로 수정해주고 학습 진행해줘. 그리고 cal_ic_lpips 코드랑 cal_kid_edit 코드로 이미지 품질도 측정해줘.
+
+> localization도 1000장 쓰게 고쳐줘. 내가 시킨 대로, 복사해온 후에 복사본을 수정해야 해. 원본은 수정하지 마.
+
+> 원본 localization은 한 클래스 당 500장씩, 전체 카테고리는 500*클래스 수 만큼 사용해서 학습하는데, 여기서도 동일하게 1000*클래스 수 만큼 학습되는 거 맞아?
+
+### Claude
+- 이전 평가(원본 코드, 500장 제한) 결과는 `outputs/anodiff_eval/flux_mvtec7/`에 보존.
+- `~/Drive/anomalydiffusion`의 train/test-localization, train/test-classification, `unet_utils/`를 `evaluation/anodiff/`로 복사해 **수정 전 상태로 먼저 커밋**(0f2da1b). 원본과 바이트 단위 동일함을 확인했고, 원본은 수정하지 않음. 사용자가 넣어둔 `cal_ic_lpips.py`, `cal_kid_edit.py`는 `evaluation/`으로 옮겨 같이 커밋.
+- 복사본 수정 (`# [원본]` 주석으로 원래 코드 유지):
+  - `unet_utils/data_loader.py`: 종류별 사용 장수 `--max_per_class` (기본 1000, 원본 500 고정). localization은 epoch 길이(length=500)가 고정이라 원본 `idx % len` 방식으로는 0~499번만 뽑히므로 `--gen_index random`(클래스 내 랜덤 인덱스) 추가 → 0~999 전체 사용 확인.
+  - train-localization / train-classification / test-classification에 인자 추가.
+- `evaluation/cal_kid_edit.py`: `--real_split all|heldout`(heldout = 학습에 쓴 앞 1/3 제외, 논문 기준), `--seed` 추가. 기본값은 원본 동작. CRLF 줄바꿈 유지.
+- `scripts/eval_anodiff.sh`: 기본 코드를 `evaluation/anodiff/`로, 결과를 `outputs/anodiff_eval/flux_mvtec7_n1000/`으로 변경.
+- `scripts/eval_quality.sh` 추가: KID(all, heldout) → IC-LPIPS. 결과 `outputs/quality_eval/flux_mvtec7/`.
+- GPU 1에서 순차 실행: `eval_quality.sh` → `eval_anodiff.sh` (bottle, hazelnut, zipper).
+- 질문 답변: localization은 학습에 쓰이는 이미지 풀이 1000×클래스 수가 맞음. 하지만 학습량(iteration)은 원본과 같음. epoch = 500 샘플(절반은 good) × 200 epoch로 고정이고, 원본도 epoch마다 500×클래스 수를 전부 보는 구조가 아님. classification은 epoch 길이가 데이터 수×5라 1000장이면 epoch당 iteration이 2배가 됨.
+
+---
+
 <!-- === LOG END === -->

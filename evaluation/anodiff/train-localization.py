@@ -186,6 +186,11 @@ if __name__=="__main__":
     parser.add_argument('--test_defect', type=str, default=None,
                         help='If set, evaluate only on good + this defect class (e.g. crack, manipulated_front)')
 
+    parser.add_argument('--max_per_class', type=int, default=1000,
+                        help='[DefectFill] 결함 종류별 학습에 사용할 생성 이미지 수 (원본 코드는 500 고정)')
+    parser.add_argument('--gen_index', type=str, default='random', choices=['random', 'idx'],
+                        help="[DefectFill] 결함 이미지 선택 방식. random: 클래스 내 랜덤 (전체 사용), idx: 원본(idx %% len)")
+
     args = parser.parse_args()
 
     obj_batch =  [

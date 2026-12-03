@@ -25,10 +25,18 @@ parser.add_argument("--real_path", type=str, required=True, help="Path to the re
 parser.add_argument("--generated_path", type=str, required=True, help="Path to the generated image dataset")
 parser.add_argument("--category", type=str, nargs="+", default=None)
 parser.add_argument("--output_path", type=str)
+# [DefectFill] 실제 이미지 범위. all: 원본 동작 (test/<defect> 전체),
+#   heldout: 파일 번호순 앞 1/3(생성 모델 학습에 사용된 이미지)을 제외한 나머지 2/3만 사용 (논문 Sec. 4.1)
+parser.add_argument("--real_split", type=str, default="all", choices=["all", "heldout"])
+parser.add_argument("--seed", type=int, default=None, help="[DefectFill] KID subset 샘플링 seed (기본 None = 원본처럼 비고정)")
 args = parser.parse_args()
+if args.seed is not None:
+    np.random.seed(args.seed)
 
 os.makedirs(args.output_path, exist_ok=True)
-basename = os.path.basename(args.generated_path)
+basename = os.path.basename(args.generated_path.rstrip('/'))
+if args.real_split != "all":
+    basename = f"{basename}_{args.real_split}"  # [DefectFill] 결과 로그 파일 구분
 logging.basicConfig(filename=f'{args.output_path}/{basename}_kid_score_log.txt',
                     level=logging.INFO,
                     format='%(asctime)s - %(message)s')
@@ -201,6 +209,9 @@ def main():
             print(f"Generated path: {generated_class_folder}")
             
             real_image_paths = get_image_paths_from_folder(real_class_folder)
+            if args.real_split == "heldout":  # [DefectFill] 학습에 쓴 앞 1/3 제외
+                real_image_paths = sorted(real_image_paths, key=lambda p: int(os.path.splitext(os.path.basename(p))[0]))
+                real_image_paths = real_image_paths[len(real_image_paths) // 3:]
             generated_image_paths = get_image_paths_from_folder(generated_class_folder)
 
             if real_image_paths and generated_image_paths:

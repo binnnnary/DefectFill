@@ -191,6 +191,8 @@ if __name__=="__main__":
     parser.add_argument('--gen_index', type=str, default='random', choices=['random', 'idx'],
                         help="[DefectFill] 결함 이미지 선택 방식. random: 클래스 내 랜덤 (전체 사용), idx: 원본(idx %% len)")
 
+    parser.add_argument('--add_real_train', action='store_true', default=False,
+                        help='[DefectFill-real] 생성 이미지에 실제 학습 결함 이미지(MVTec test 앞 1/3 + GT 마스크)를 합쳐 학습')
     args = parser.parse_args()
 
     obj_batch =  [

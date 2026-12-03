@@ -7,6 +7,25 @@ from torchvision import transforms
 import random
 from PIL import Image
 from unet_utils.augmentations import apply_augment
+# [DefectFill-real] 실제 학습 결함 이미지(MVTec test/<defect>의 파일 번호순 앞 1/3 + ground_truth 마스크)를 반환.
+#   테스트(MVTecDRAEMTestDataset_partial, MVTec_classification_test)는 같은 규칙으로 앞 1/3을 제외하므로 겹치지 않음.
+#   FLUX_mvtec7의 train/<defect>(DefectFill 생성 모델 학습 데이터)와 동일한 이미지.
+def real_train_pairs(mvtec_path, sample_name, anomaly_name):
+    img_dir = os.path.join(mvtec_path, sample_name, 'test', anomaly_name)
+    gt_dir = os.path.join(mvtec_path, sample_name, 'ground_truth', anomaly_name)
+    _EXTS = {'.jpg', '.jpeg', '.png', '.bmp'}
+    files = [f for f in os.listdir(img_dir) if os.path.splitext(f)[1].lower() in _EXTS]
+    files.sort(key=lambda x: int(os.path.splitext(x)[0]))
+    files = files[:len(files) // 3]
+    pairs = []
+    for f in files:
+        stem = os.path.splitext(f)[0]
+        mask = os.path.join(gt_dir, stem + '_mask.png')
+        if not os.path.isfile(mask):
+            mask = os.path.join(gt_dir, stem + '.png')
+        pairs.append((os.path.join(img_dir, f), mask))
+    return pairs
+
 class MVTecDRAEMTestDataset_partial(Dataset):
 
     def __init__(self, root_dir, resize_shape=None, anomaly_filter=None):
@@ -136,6 +155,11 @@ class MVTec_Anomaly_Detection(Dataset):
             for i in range(min(len(mask_files), len(img_files), max_per_class)):
                 img_path.append(os.path.join(img_dir,  img_files[i]))
                 mask_path.append(os.path.join(mask_dir, mask_files[i]))
+            # [DefectFill-real] 생성 이미지에 실제 학습 결함 이미지를 합침 (--add_real_train)
+            if getattr(args, 'add_real_train', False):
+                for rp, rm in real_train_pairs(args.mvtec_path, sample_name, anomaly):
+                    img_path.append(rp)
+                    mask_path.append(rm)
             self.img_paths.append(img_path.copy())
             self.mask_paths.append(mask_path.copy())
         for i in range(l):
@@ -212,6 +236,11 @@ class MVTec_classification_train(Dataset):
             for i in range(n):
                 self.img_paths.append(os.path.join(img_dir, img_files[i]))
                 self.labels.append(idx)
+            # [DefectFill-real] 실제 학습 결함 이미지 추가 (--add_real_train)
+            if getattr(args, 'add_real_train', False):
+                for rp, _ in real_train_pairs(args.mvtec_path, sample_name, anomaly):
+                    self.img_paths.append(rp)
+                    self.labels.append(idx)
         self.loader=transforms.Compose([
             transforms.ToTensor(),
             transforms.Resize([256,256])

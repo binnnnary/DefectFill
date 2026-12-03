@@ -255,4 +255,23 @@ git 기록(`ca832c3 Added dataset`, 2026-02-13)과 폴더 내용, README를 확�
 
 ---
 
+## Turn 14 (2026-12-03)
+
+### 사용자
+> eval 코드 하나 더 만들어서, 이번엔 실제 train 데이터까지 합쳐서 학습 진행하도록 수정해서 gpu 3에서 돌려줘
+
+### Claude
+- `evaluation/anodiff/`(1000장 버전)를 `evaluation/anodiff_real/`로 복사해 수정 전 상태로 먼저 커밋(c37694b). 그 뒤 복사본만 수정함.
+- `unet_utils/data_loader.py`에 `real_train_pairs()`를 추가함. MVTec `test/<defect>`의 파일 번호순 앞 1/3과 `ground_truth` 마스크를 가져오는 함수임.
+  - 테스트는 같은 규칙으로 앞 1/3을 빼므로 겹치지 않음. 가져오는 이미지는 FLUX_mvtec7의 train과 같음.
+  - `--add_real_train`이면 localization과 classification 학습 풀에 클래스별로 추가함.
+  - 추가된 장수: bottle 20, hazelnut 22, zipper 37 (클래스당 5~7장, 1000장에 더해짐).
+- train-localization, train-classification, test-classification에 `--add_real_train` 인자를 추가함.
+- `scripts/prepare_anodiff_eval.py`: symlink가 이미 같은 대상을 가리키면 다시 만들지 않음. 동시에 도는 GPU 1 평가가 읽는 중인 링크를 지우지 않기 위함.
+- GPU 3에서 실행:
+  - `ANODIFF_DIR=evaluation/anodiff_real ... --add_real_train ... bash scripts/eval_anodiff.sh 3 bottle hazelnut zipper`
+  - 결과 위치: `outputs/anodiff_eval/flux_mvtec7_n1000_real/`
+
+---
+
 <!-- === LOG END === -->

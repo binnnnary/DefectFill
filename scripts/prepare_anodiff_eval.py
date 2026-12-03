@@ -55,6 +55,9 @@ def main():
                 for sub, fname in pairs.items():
                     link = os.path.join(dst, sub, f"{i}.png")
                     target = os.path.abspath(os.path.join(src, fname))
+                    # 이미 같은 대상을 가리키면 그대로 둠 (다른 평가가 같은 폴더를 읽는 중일 수 있음)
+                    if os.path.islink(link) and os.readlink(link) == target:
+                        continue
                     if os.path.islink(link) or os.path.exists(link):
                         os.remove(link)
                     os.symlink(target, link)

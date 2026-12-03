@@ -131,7 +131,9 @@ def train_on_device(obj_names, args):
 
         loss_focal = FocalLoss()
 
-        dataset = MVTec_Anomaly_Detection(args,obj_name,length=500)
+        # [원본] dataset = MVTec_Anomaly_Detection(args,obj_name,length=500)
+        # [DefectFill] epoch 길이를 --loc_length로 지정 (기본 1000 = 생성 이미지 장수, 원본 500). 샘플은 원본처럼 50% 정상 / 50% 결함
+        dataset = MVTec_Anomaly_Detection(args,obj_name,length=args.loc_length)
         dataloader = DataLoader(dataset, batch_size=args.bs,
                                 shuffle=True, num_workers=16)
 
@@ -193,6 +195,8 @@ if __name__=="__main__":
 
     parser.add_argument('--add_real_train', action='store_true', default=False,
                         help='[DefectFill-real] 생성 이미지에 실제 학습 결함 이미지(MVTec test 앞 1/3 + GT 마스크)를 합쳐 학습')
+    parser.add_argument('--loc_length', type=int, default=1000,
+                        help='[DefectFill] localization epoch당 샘플 수 (원본 코드는 500 고정)')
     args = parser.parse_args()
 
     obj_batch =  [

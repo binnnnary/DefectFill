@@ -6,7 +6,7 @@
 # 객체는 순차 실행. 사용법: bash scripts/eval_anodiff.sh <GPU_ID> <obj1> [obj2 ...]
 # 기본은 evaluation/anodiff/ (복사본, 종류별 MAX_PER_CLASS=1000장 사용).
 #   원본 코드(500장 제한)로 돌리려면: ANODIFF_DIR=~/Drive/anomalydiffusion LOC_EXTRA_ARGS= CLF_EXTRA_ARGS= EVAL_ROOT=... bash ...
-#   실제 학습 결함 이미지까지 합쳐 학습: ANODIFF_DIR=$PWD/evaluation/anodiff_real LOC_EXTRA_ARGS="--max_per_class 1000 --gen_index random --add_real_train" CLF_EXTRA_ARGS="--max_per_class 1000 --add_real_train" EVAL_ROOT=outputs/anodiff_eval/flux_mvtec7_n1000_real
+#   실제 학습 결함 이미지까지 합쳐 학습: ANODIFF_DIR=$PWD/evaluation/anodiff_real LOC_EXTRA_ARGS="--max_per_class 1000 --gen_index random --loc_length 1000 --add_real_train" CLF_EXTRA_ARGS="--max_per_class 1000 --add_real_train" EVAL_ROOT=outputs/anodiff_eval/flux_mvtec7_n1000_real
 set -u
 
 GPU_ID="$1"; shift
@@ -16,7 +16,7 @@ PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 ANODIFF_DIR="${ANODIFF_DIR:-$PROJECT_DIR/evaluation/anodiff}"
 MAX_PER_CLASS="${MAX_PER_CLASS:-1000}"
 # 복사본 전용 옵션 (원본 코드에는 없음)
-LOC_EXTRA_ARGS="${LOC_EXTRA_ARGS---max_per_class $MAX_PER_CLASS --gen_index random}"
+LOC_EXTRA_ARGS="${LOC_EXTRA_ARGS---max_per_class $MAX_PER_CLASS --gen_index random --loc_length $MAX_PER_CLASS}"
 CLF_EXTRA_ARGS="${CLF_EXTRA_ARGS---max_per_class $MAX_PER_CLASS}"
 PYTHON="${EVAL_PYTHON:-$HOME/.venv_anomaly_editor/bin/python}"   # AnomalyDiffusion 평가에 써오던 환경
 MVTEC="${MVTEC:-$HOME/Data/mvtec}"

@@ -363,4 +363,21 @@ git 기록(`ca832c3 Added dataset`, 2026-02-13)과 폴더 내용, README를 확�
 
 ---
 
+## Turn 20 (2026-12-04)
+
+### 사용자
+> 근데 왜 내 깃허브 repository로 안올라가잇지?
+
+> (선택지 답변) DefectFill을 private으로 만들어뒀으니까 거기에 푸시해줘
+
+### Claude
+- 원인은 두 가지였음.
+  - 지금까지 로컬에서만 커밋·머지하고 push는 하지 않았음.
+  - `origin`이 사용자 저장소가 아니라 원래 코드 저장소(`axelsig1/DefectFill`)를 가리키고 있었음.
+- 기존 `origin`의 이름을 `upstream`으로 바꾸고, `origin = git@github.com:binnnnary/DefectFill.git`(private, 빈 저장소)을 추가함.
+- `main`과 `paper-alignment`를 push하고 upstream tracking을 설정함. 기본 브랜치는 main임.
+- `outputs/`, `.venv/`는 .gitignore에 있어 올라가지 않음. `DefectFill.pdf`도 추적하지 않는 파일이라 올라가지 않음.
+
+---
+
 <!-- === LOG END === -->

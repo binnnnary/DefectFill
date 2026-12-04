@@ -352,4 +352,15 @@ git 기록(`ca832c3 Added dataset`, 2026-02-13)과 폴더 내용, README를 확�
 
 ---
 
+## Turn 19 (2026-12-04)
+
+### 사용자
+> 커밋하고 머지해줘
+
+### Claude
+- 작업 내용은 모두 커밋된 상태였음. `DefectFill.pdf`는 지금까지처럼 추적하지 않음.
+- 이 로그를 `paper-alignment`에 커밋한 뒤 `main`에 머지함 (`main`이 갈라지지 않아 fast-forward). push는 하지 않음.
+
+---
+
 <!-- === LOG END === -->

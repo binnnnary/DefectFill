@@ -468,4 +468,21 @@ git 기록(`ca832c3 Added dataset`, 2026-02-13)과 폴더 내용, README를 확�
 
 ---
 
+## Turn 27 (2026-12-07)
+
+### 사용자
+> 혹시 학습시에는 gs가 몇으로 설정됐었어? 그리고 논문에는 gs 몇으로 나왔는지 알려줘
+
+### Claude
+- 학습에는 gs라는 설정이 없음. CFG는 생성(sampling) 단계에서만 쓰는 값임.
+  - `train.py`에는 guidance 관련 코드가 없음.
+  - 학습은 항상 조건부 프롬프트("A photo of sks", "A [obj] with sks")로만 진행됨. CFG 학습에 흔히 쓰는 빈 프롬프트 dropout도 없음.
+  - gs는 `model.generate()` 기본값 7.5, `inference.py`의 `--guidance_scale` 기본값 7.5로 생성할 때만 적용됨.
+- 논문(본문과 Appendix)에는 guidance scale 값이 나오지 않음.
+  - "guidance"는 Related Work의 CLiC "cross-attention guidance [5]" 한 곳뿐이고, CFG와는 다른 개념임.
+  - 생성 설정으로 명시된 것은 "DDIM scheduler with 50 denoising steps"뿐임.
+  - 따라서 7.5는 초안 코드가 정한 값(diffusers 기본값과 같음)임.
+
+---
+
 <!-- === LOG END === -->

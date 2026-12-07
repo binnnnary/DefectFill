@@ -421,4 +421,16 @@ git 기록(`ca832c3 Added dataset`, 2026-02-13)과 폴더 내용, README를 확�
 
 ---
 
+## Turn 24 (2026-12-07)
+
+### 사용자
+> 그걸 ~/Drive/DefectFill/outputs에 복사해줘
+
+### Claude
+- `~/Drive`는 NAS(CIFS) 마운트이고 `~/Drive/DefectFill/outputs`는 없어서 새로 만듦.
+- `outputs/final_checkpoints/`를 `~/Drive/DefectFill/outputs/final_checkpoints/`로 복사함 (2.7GB, 약 31초).
+- 파일 146개(`checkpoint_final.pt` 73개 + `train_config.json` 73개)를 `cmp`로 확인해 모두 일치함.
+
+---
+
 <!-- === LOG END === -->

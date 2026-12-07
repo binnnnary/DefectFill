@@ -448,4 +448,24 @@ git 기록(`ca832c3 Added dataset`, 2026-02-13)과 폴더 내용, README를 확�
 
 ---
 
+## Turn 26 (2026-12-07)
+
+### 사용자
+> 생성 결과 보니까 굉장히 noisy해서, 학습이 잘 안된 것 같은데 코드에서 원인을 추려보자
+
+### Claude
+- 생성 결과 확인: 마스크 안이 결함이 아니라 색이 과포화된 무지개빛 artifact로 채워짐 (bottle, hazelnut, zipper 공통).
+- 진단 실험 (같은 이미지·마스크·seed, 조건만 바꿈). 이미지와 스크립트는 `outputs/diagnostics/noisy_generation/`에 저장.
+  - **guidance scale(CFG)이 주원인임을 확인함.** gs 1~2에서는 실제 결함처럼 자연스럽고, gs 4부터 색이 틀어지며, gs 7.5(초안 기본값)에서 무지개 artifact가 생김. hazelnut/crack, zipper/broken_teeth 모두 같음.
+  - 학습 step이 진행될수록(500 → 1000 → final) 같은 gs에서도 과포화가 심해짐. 개념이 강하게 학습될수록 CFG가 그 차이를 증폭함.
+  - fp16과 fp32 결과가 동일하므로 정밀도 문제는 아님. LoRA를 끈 base 모델은 gs 7.5에서도 깨지지 않으므로 pipeline이나 attention processor 문제도 아님.
+  - checkpoint 로딩은 정상임 (lora_B 128/128 반영, NaN 없음). 학습 설정도 논문과 같음 (fp32, LR, 2000 step).
+  - 논문에는 guidance scale 언급이 없음. 7.5는 초안이 정한 값임.
+- 부수 발견: `model.compute_masked_mse`가 분자는 latent 4채널을 모두 더하고 분모는 1채널 마스크 합으로 나눔.
+  - 그래서 L_def·L_obj가 원소별 MSE의 4배로 계산됨.
+  - Adam이라 학습 속도 영향은 작지만, L_attn(0.05)의 상대 가중치가 사실상 1/4로 줄어듦.
+- 수정 제안: (1) 생성 guidance scale을 1~2로 낮춤 (가장 큰 효과), (2) masked MSE 정규화를 채널 평균으로 고침. 사용자 확인 후 적용하기로 함.
+
+---
+
 <!-- === LOG END === -->

@@ -433,4 +433,19 @@ git 기록(`ca832c3 Added dataset`, 2026-02-13)과 폴더 내용, README를 확�
 
 ---
 
+## Turn 25 (2026-12-07)
+
+### 사용자
+> 생성 명령어 뭐라고 넣으면 돼?
+
+### Claude
+- 객체 단위 생성 (종류별 N장, 순차):
+  `SPLIT_MODE=per_type bash scripts/generate_objects.sh <GPU> 1000 <obj1> [obj2 ...]`
+  - 백그라운드로 돌리려면 `setsid nohup ... > /dev/null 2>&1 &`로 감쌈.
+  - 진행 상황은 `outputs/generated/flux_mvtec7/summary.log`, 출력은 `outputs/generated/flux_mvtec7/<obj>/<type>/`.
+- 카테고리 하나만 생성할 때는 `inference.py`를 직접 실행함 (generate_objects.sh가 넘기는 인자와 같음).
+- 주의: 스크립트는 `$CKPT_ROOT/<obj>/<type>/checkpoints/checkpoint_final.pt` 경로를 찾음. `final_checkpoints/`는 `checkpoints/` 폴더가 없는 구조라 `CKPT_ROOT`로 바로 쓸 수 없음. 기본값(`outputs/flux_mvtec7`)을 그대로 쓰면 됨.
+
+---
+
 <!-- === LOG END === -->

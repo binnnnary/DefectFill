@@ -408,4 +408,17 @@ git 기록(`ca832c3 Added dataset`, 2026-02-13)과 폴더 내용, README를 확�
 
 ---
 
+## Turn 23 (2026-12-07)
+
+### 사용자
+> 모든 객체 final.pt만 복사해서 모아서 디렉토리 만들어줘
+
+### Claude
+- 73개 카테고리의 `checkpoint_final.pt`와 `train_config.json`을 `outputs/final_checkpoints/flux_mvtec7/<obj>/<type>/`에 복사함 (`cp -p`, 총 2.7GB). 원본은 그대로 둠.
+- 73개 모두 원본과 `cmp`로 바이트 단위 일치를 확인함.
+  - 처음 검증 루프는 경로 조합 실수(`/checkpoints/` 누락)로 MISMATCH를 잘못 출력했음. 경로를 고쳐 다시 검증해 `ok=73 bad=0`.
+- `outputs/` 아래라 git에는 포함되지 않음.
+
+---
+
 <!-- === LOG END === -->

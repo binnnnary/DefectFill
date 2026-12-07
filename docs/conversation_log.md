@@ -393,4 +393,19 @@ git 기록(`ca832c3 Added dataset`, 2026-02-13)과 폴더 내용, README를 확�
 
 ---
 
+## Turn 22 (2026-12-07)
+
+### 사용자
+> 학습된 웨이트 어디에 저장되어 있어?
+
+### Claude
+- 위치: `~/DefectFill/outputs/flux_mvtec7/<obj>/<type>/checkpoints/` (73개 카테고리).
+  - 최종 가중치 `checkpoint_final.pt`, 중간 저장 `checkpoint_500/1000/1500/2000.pt`. 파일당 약 37MB, 전체 약 14GB.
+- 같은 폴더에 `train_config.json`, `train_log.txt`, `stdout.log`, `tensorboard/`가 있음.
+- checkpoint 내용: `step`, `text_encoder_lora`(184 tensors), `unet_lora`(256 tensors), `optimizer`, `learned_embedding`, `placeholder_token`("sks"), `placeholder_token_id`(48136).
+  - LoRA 가중치만 들어 있음. 추론할 때는 base SD2-inpainting 모델 위에 LoRA를 불러옴.
+- `outputs/`는 .gitignore에 있어 GitHub에는 올라가지 않음. 로컬 디스크(/dev/nvme0n1p2)에만 있음.
+
+---
+
 <!-- === LOG END === -->

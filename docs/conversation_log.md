@@ -380,4 +380,17 @@ git 기록(`ca832c3 Added dataset`, 2026-02-13)과 폴더 내용, README를 확�
 
 ---
 
+## Turn 21 (2026-12-07)
+
+### 사용자
+> 지금 학습된 카테고리가 뭐뭐 있지?
+
+### Claude
+- `outputs/flux_mvtec7/<obj>/<type>/checkpoints/checkpoint_final.pt` 기준으로 **MVTec 15개 객체, 73개 결함 카테고리 모두 학습 완료**.
+  - bottle 3, cable 8, capsule 5, carpet 5, grid 5, hazelnut 4, leather 5, metal_nut 4, pill 7, screw 5, tile 5, toothbrush 1, transistor 4, wood 5, zipper 7.
+- 생성(종류별 1000장)과 평가는 bottle, hazelnut, zipper만 진행됨.
+- 논문 정량평가 대상 중 생성하지 않은 객체: capsule, carpet, leather, pill, tile, toothbrush, wood.
+
+---
+
 <!-- === LOG END === -->

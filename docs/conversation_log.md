@@ -520,4 +520,19 @@ git 기록(`ca832c3 Added dataset`, 2026-02-13)과 폴더 내용, README를 확�
 
 ---
 
+## Turn 30 (2026-12-07)
+
+### 사용자
+> 생성 그냥 멈춰줘
+
+### Claude
+- gs 비교 생성을 모두 중지함 (`compare_guidance.sh`, `generate_objects.sh`, `inference.py` 프로세스 종료). 남은 프로세스 0개, 반쯤 저장된 파일 없음.
+- 중지 시점 생성량 (`outputs/guidance_compare/gs*/generated/`):
+  - 공통: bottle/broken_large 12장, broken_small 10장
+  - bottle/contamination: gs1 6장, gs1.5 10장, gs2 7장
+  - hazelnut, zipper는 생성 전
+- 품질 측정(KID, IC-LPIPS)은 생성 뒤에 실행되도록 되어 있어 gs 1/1.5/2는 측정되지 않음. baseline(gs 7.5) 측정 결과만 있음.
+
+---
+
 <!-- === LOG END === -->

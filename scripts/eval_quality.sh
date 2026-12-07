@@ -3,6 +3,7 @@
 # 입력은 prepare_anodiff_eval.py가 만든 <DATA_ROOT>/<obj>/<type>/image/ (symlink)
 # KID는 실제 이미지 범위 2가지로 측정: all(원본 코드 동작, test 전체) / heldout(학습에 쓴 앞 1/3 제외, 논문 기준)
 # 사용법: bash scripts/eval_quality.sh <GPU_ID> <obj1> [obj2 ...]
+#   PREP_LIMIT=N: 결함 종류별 앞 N장만 측정 (prepare_anodiff_eval.py --limit)
 set -u
 
 GPU_ID="$1"; shift
@@ -18,6 +19,7 @@ SUMMARY="$OUT/summary.log"
 
 "$PROJECT_DIR/.venv/bin/python" "$PROJECT_DIR/scripts/prepare_anodiff_eval.py" \
     --gen_root "$GEN_ROOT" --out_root "$DATA_ROOT" --mvtec_path "$MVTEC" --objects "${OBJECTS[@]}" \
+    ${PREP_LIMIT:+--limit $PREP_LIMIT --expect $PREP_LIMIT} \
     >> "$OUT/prepare.log" 2>&1 || { echo "prepare failed" >> "$SUMMARY"; exit 1; }
 
 run() {

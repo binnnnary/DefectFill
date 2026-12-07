@@ -31,6 +31,8 @@ def main():
     p.add_argument("--mvtec_path", default=os.path.expanduser("~/Data/mvtec"),
                    help="결함 종류가 MVTec test 폴더와 일치하는지 확인용")
     p.add_argument("--expect", type=int, default=1000, help="종류별 기대 장수 (부족하면 경고)")
+    p.add_argument("--limit", type=int, default=None,
+                   help="종류별 앞에서부터 N장만 사용 (예: 기존 1000장 중 0000~0099를 비교 기준으로 사용)")
     args = p.parse_args()
 
     pat = re.compile(r"^(\d+)_generated\.png$")
@@ -46,6 +48,8 @@ def main():
             for sub in ("image", "mask", "ori"):
                 os.makedirs(os.path.join(dst, sub), exist_ok=True)
             idxs = sorted(m.group(1) for f in os.listdir(src) if (m := pat.match(f)))
+            if args.limit is not None:
+                idxs = idxs[:args.limit]
             n = 0
             for i in idxs:
                 pairs = {"image": f"{i}_generated.png", "mask": f"{i}_mask.png", "ori": f"{i}_original.png"}

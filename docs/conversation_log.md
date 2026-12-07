@@ -485,4 +485,24 @@ git 기록(`ca832c3 Added dataset`, 2026-02-13)과 폴더 내용, README를 확�
 
 ---
 
+## Turn 28 (2026-12-07)
+
+### 사용자
+> gs 1, 1.5, 2로 비교 생성 돌려줘. 그리고 너가 원인 찾을 때 어떤 거 어떤 거 시도했었는지 기록해놔줘 나중에 보고서 작성해야 해
+
+> 생성 10장씩만 해줘 100장 안해도 돼
+
+### Claude
+- `scripts/generate_objects.sh`에 `GUIDANCE` 환경변수를 추가함 (`--guidance_scale`로 전달, 기본 7.5).
+- `scripts/prepare_anodiff_eval.py`에 `--limit N`을 추가하고, `scripts/eval_quality.sh`에서 `PREP_LIMIT=N`으로 넘김.
+- `scripts/compare_guidance.sh <GPU> <GS> <N> <objs...>` 추가: gs별 생성 → 변환 → KID(all/heldout)·IC-LPIPS 측정.
+  - `GS=baseline`이면 생성 없이 기존 gs 7.5 결과의 앞 N장(같은 seed·마스크)을 측정함.
+- 실행: gs 1 → GPU 0, gs 1.5 → GPU 1, gs 2 → GPU 2, baseline(7.5) → GPU 3. 대상은 bottle, hazelnut, zipper. 결과 `outputs/guidance_compare/gs*/`.
+  - 종류별 100장으로 시작했다가 사용자 요청으로 중지하고 10장으로 재시작함. 이미 만든 이미지는 번호가 같아 재사용함. baseline의 100장 측정 중간 결과는 삭제함.
+- 원인 분석 기록을 `docs/reports/noisy_generation_diagnosis.md`로 작성함.
+  - 내용: 증상, 설정, 가설 6개, 진단 9가지(방법·결과·판단), 결론 표, 후속 조치.
+  - 그림은 `docs/reports/figures/noisy_generation/`, 진단 스크립트는 `docs/reports/scripts/`에 넣어 git에 포함함.
+
+---
+
 <!-- === LOG END === -->

@@ -1075,4 +1075,34 @@ bottle 27.34/20.16/21.10, 0.128/0.119 · hazelnut 17.76/13.32/17.56, 0.310/0.293
 
 ---
 
+## Turn 53 (2026-12-17)
+
+### 사용자
+> ! git config --global credential.helper store
+
+### Claude
+메시지 앞 공백 때문에 명령이 실행되지 않아 Claude가 `git config --global credential.helper store`를 대신 실행함. 아직 `~/.git-credentials`가 없어 인증 정보 입력 필요 → 사용자가 직접 push하며 사용자명/PAT 입력하도록 안내 (token을 대화에 붙여넣지 않도록 함).
+
+---
+
+## Turn 54 (2026-12-17)
+
+### 사용자
+> ! git config --global credential.helper store
+
+### Claude
+`credential.helper=store`는 이미 설정되어 있음을 확인. 남은 단계는 사용자 터미널에서 `git push` 후 사용자명/PAT 입력 (또는 `~/.git-credentials` 작성) 안내.
+
+---
+
+## Turn 55 (2026-12-17)
+
+### 사용자
+> push 했어 확인해줘
+
+### Claude
+`git fetch` 성공(인증 저장 확인). `origin/main` = `c75edf8`(병합 커밋)로 로컬과 일치, push 정상 반영됨. 이후 추가된 로그(Turn 53~55)를 커밋해 push.
+
+---
+
 <!-- === LOG END === -->

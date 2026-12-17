@@ -1,17 +1,10 @@
-import os
-# Hugging Face Mirror Configuration
-# Option 1: hf-mirror.com (Available in some regions)
-# Option 2: Use ModelScope as an alternative
-USE_MODELSCOPE = False  # Set to True for ModelScope, False for HuggingFace
-
 import torch
 import torch.nn as nn
-from diffusers import StableDiffusionInpaintPipeline, DDIMScheduler, UNet2DConditionModel
-from transformers import CLIPTextModel
+from diffusers import StableDiffusionInpaintPipeline, DDIMScheduler
 from peft import LoraConfig, get_peft_model
 import lpips
 import torch.nn.functional as F
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Optional
 import math
 from diffusers.models.attention_processor import Attention, AttnProcessor
 
@@ -25,6 +18,7 @@ class AttentionStoreProcessor(AttnProcessor):
         self.name = name
 
     def __call__(self, attn: Attention, hidden_states, encoder_hidden_states=None, attention_mask=None, temb=None):
+        # temb: diffusers processor 인터페이스상 keyword로 전달될 수 있어 이름 유지 (사용하지 않음)
         batch_size, sequence_length, _ = hidden_states.shape
         attention_mask = attn.prepare_attention_mask(attention_mask, sequence_length, batch_size)
         
@@ -98,96 +92,42 @@ class AttentionStoreProcessor(AttnProcessor):
 
 class DefectFillModel(nn.Module):
     def __init__(self, device="cuda", lora_rank=8, lora_alpha=16, seed=42, placeholder_token="sks",
-                 lora_dropout=0.1, torch_dtype=torch.float16, use_new_token=False):
+                 lora_dropout=0.1, torch_dtype=torch.float16):
         """
         [논문 반영]
-        - placeholder_token: 논문은 [V*] 토큰으로 기존 단어 "sks"를 사용 (초안 기본값: "<defect>")
-        - use_new_token: True면 초안 방식(새 토큰 추가 + "defect" 임베딩으로 초기화) 사용
+        - placeholder_token: 논문은 [V*] 토큰으로 기존 단어 "sks"를 사용
         - lora_dropout: 논문 Appendix A, dropout 0.1
         - torch_dtype: 학습은 float32 권장(fp16 가중치로 AdamW 학습 시 불안정), 생성은 float16 가능
         """
         super().__init__()
         torch.manual_seed(seed)
-        self.device = device
         self.torch_dtype = torch_dtype
         self.store_attention = True  # cross-attention map 저장 여부
         
         # Base Model ID
         hf_model_id = "sd2-community/stable-diffusion-2-inpainting"
         
-        # Select model source based on configuration
-        if USE_MODELSCOPE:
-            try:
-                from modelscope import snapshot_download
-                print(f"[ModelScope] Downloading model: {hf_model_id}")
-                local_model_path = snapshot_download(hf_model_id)
-                print(f"[ModelScope] Model downloaded to: {local_model_path}")
-                
-                self.pipeline = StableDiffusionInpaintPipeline.from_pretrained(
-                    local_model_path,
-                    torch_dtype=self.torch_dtype
-                ).to(device)
-                
-                self.scheduler = DDIMScheduler.from_pretrained(
-                    local_model_path,
-                    subfolder="scheduler"
-                )
-            except ImportError:
-                print("[Warning] modelscope not installed. Try: pip install modelscope")
-                print("[Info] Attempting HuggingFace fallback...")
-                self.pipeline = StableDiffusionInpaintPipeline.from_pretrained(
-                    hf_model_id, torch_dtype=self.torch_dtype
-                ).to(device)
-                self.scheduler = DDIMScheduler.from_pretrained(hf_model_id, subfolder="scheduler")
-        else:
-            self.pipeline = StableDiffusionInpaintPipeline.from_pretrained(
-                hf_model_id, torch_dtype=self.torch_dtype
-            ).to(device)
-            self.scheduler = DDIMScheduler.from_pretrained(hf_model_id, subfolder="scheduler")
+        self.pipeline = StableDiffusionInpaintPipeline.from_pretrained(
+            hf_model_id, torch_dtype=self.torch_dtype
+        ).to(device)
+        self.scheduler = DDIMScheduler.from_pretrained(hf_model_id, subfolder="scheduler")
         
         self.pipeline.set_progress_bar_config(disable=True)
         self.scheduler.set_timesteps(30)
         
-        # ========== Textual Inversion: Add learnable defect token [V*] ==========
+        # ========== [V*] 토큰 ==========
         self.placeholder_token = placeholder_token
-        self.use_new_token = use_new_token
 
-        if self.use_new_token:
-            # ---------- [초안 방식] 새 토큰 추가 + "defect" 임베딩으로 초기화 ----------
-            # 주의: get_peft_model 이후 임베딩은 freeze 되므로 이 토큰 임베딩은 학습되지 않음
-            # Add new token to tokenizer
-            num_added_tokens = self.pipeline.tokenizer.add_tokens([self.placeholder_token])
-            if num_added_tokens == 0:
-                print(f"[Warning] Token {self.placeholder_token} already exists in tokenizer")
-            else:
-                print(f"[Textual Inversion] Added {num_added_tokens} new token: {self.placeholder_token}")
-
-            # Resize text encoder embeddings
-            self.pipeline.text_encoder.resize_token_embeddings(len(self.pipeline.tokenizer))
-
-            # Get ID for the new token
-            self.placeholder_token_id = self.pipeline.tokenizer.convert_tokens_to_ids(self.placeholder_token)
-            print(f"[Textual Inversion] placeholder_token_id = {self.placeholder_token_id}")
-
-            # Initialize new token with the embedding of "defect"
-            initializer_token = "defect"
-            initializer_token_ids = self.pipeline.tokenizer.encode(initializer_token, add_special_tokens=False)
-            if len(initializer_token_ids) > 0:
-                initializer_token_id = initializer_token_ids[0]
-                token_embeds = self.pipeline.text_encoder.get_input_embeddings().weight.data
-                token_embeds[self.placeholder_token_id] = token_embeds[initializer_token_id].clone()
-                print(f"[Textual Inversion] Initialized '{self.placeholder_token}' using '{initializer_token}' (id={initializer_token_id})")
-        else:
-            # ---------- [논문 반영] 기존 vocabulary의 희귀 단어 "sks"를 [V*]로 사용 ----------
-            # 토큰 추가 없이 LoRA(text encoder + UNet)로 개념을 학습
-            token_ids = self.pipeline.tokenizer.encode(self.placeholder_token, add_special_tokens=False)
-            if len(token_ids) != 1:
-                raise ValueError(
-                    f"[V*] 토큰 '{self.placeholder_token}'이 {len(token_ids)}개 토큰으로 분리됩니다. "
-                    f"단일 토큰 단어를 사용하세요 (논문: 'sks')."
-                )
-            self.placeholder_token_id = token_ids[0]
-            print(f"[V*] Using existing token '{self.placeholder_token}' (id={self.placeholder_token_id})")
+        # [논문 반영] 기존 vocabulary의 희귀 단어 "sks"를 [V*]로 사용
+        # 토큰 추가 없이 LoRA(text encoder + UNet)로 개념을 학습
+        token_ids = self.pipeline.tokenizer.encode(self.placeholder_token, add_special_tokens=False)
+        if len(token_ids) != 1:
+            raise ValueError(
+                f"[V*] 토큰 '{self.placeholder_token}'이 {len(token_ids)}개 토큰으로 분리됩니다. "
+                f"단일 토큰 단어를 사용하세요 (논문: 'sks')."
+            )
+        self.placeholder_token_id = token_ids[0]
+        print(f"[V*] Using existing token '{self.placeholder_token}' (id={self.placeholder_token_id})")
 
         # LoRA Configuration
         # [논문 반영] Appendix A: rank 8, scaling factor 16, dropout 0.1, projection matrices만 학습
@@ -475,4 +415,4 @@ class DefectFillModel(nn.Module):
             images = self.pipeline.vae.decode(latents).sample
 
         self.store_attention = True
-        return (images + 1) / 2  # Convert back to [0, 1] range
+        return (images + 1) / 2  # Convert back to [0, 1] range

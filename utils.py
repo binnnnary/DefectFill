@@ -1,11 +1,10 @@
 import torch
 import torch.nn.functional as F
 import os
-from typing import Optional, Dict, Any
 
 def save_checkpoint(model, optimizer, step, path):
     """
-    Save model checkpoint - Includes LoRA weights and learnable embeddings (Textual Inversion)
+    Save model checkpoint - LoRA weights (text encoder + UNet) and optimizer state
     
     Args:
         model: The DefectFill model instance
@@ -24,20 +23,12 @@ def save_checkpoint(model, optimizer, step, path):
         "optimizer": optimizer.state_dict() if optimizer is not None else None,
     }
     
-    # Save the learnable <defect> embedding (Textual Inversion component)
-    if hasattr(model, 'placeholder_token_id'):
-        token_embeds = model.pipeline.text_encoder.get_input_embeddings().weight.data
-        checkpoint["learned_embedding"] = token_embeds[model.placeholder_token_id].clone()
-        checkpoint["placeholder_token"] = model.placeholder_token
-        checkpoint["placeholder_token_id"] = model.placeholder_token_id
-        print(f"[Checkpoint] Saving learnable embedding: {model.placeholder_token} (id={model.placeholder_token_id})")
-    
     torch.save(checkpoint, path)
     print(f"Checkpoint saved to {path}")
 
 def load_checkpoint(model, optimizer, path) -> int:
     """
-    Load model checkpoint - Restores LoRA weights and learnable embeddings
+    Load model checkpoint - Restores LoRA weights
     
     Args:
         model: The DefectFill model instance
@@ -69,61 +60,12 @@ def load_checkpoint(model, optimizer, path) -> int:
             unet_sd[k] = v.to(unet_sd[k].device)
     model.pipeline.unet.load_state_dict(unet_sd)
     
-    # Load the learnable <defect> embedding (Textual Inversion)
-    if "learned_embedding" in checkpoint and hasattr(model, 'placeholder_token_id'):
-        learned_emb = checkpoint["learned_embedding"]
-        token_embeds = model.pipeline.text_encoder.get_input_embeddings().weight.data
-        token_embeds[model.placeholder_token_id] = learned_emb.to(token_embeds.device)
-        print(f"[Checkpoint] Loaded learnable embedding: {model.placeholder_token} (id={model.placeholder_token_id})")
-    
     # Load optimizer state if provided
     if optimizer is not None and "optimizer" in checkpoint:
         optimizer.load_state_dict(checkpoint["optimizer"])
     
     print(f"Checkpoint loaded from {path}")
     return checkpoint["step"]
-
-
-def compute_spatial_lpips(lpips_model, img1, img2, mask, smooth_boundary=True):
-    """
-    Calculates the Perceptual Distance specifically within the masked region using Spatial LPIPS
-    
-    Args:
-        lpips_model: LPIPS model instance initialized with spatial=True
-        img1: Reference image [B, 3, H, W], range [-1, 1]
-        img2: Comparison image [B, 3, H, W], range [-1, 1]
-        mask: Defect mask [B, 1, H, W], range [0, 1]
-        smooth_boundary: Whether to blur the mask edges to avoid boundary artifacts
-    
-    Returns:
-        lpips_score: LPIPS score for the masked region (scalar)
-    """
-    # 1. Compute spatial LPIPS map (pixel-wise perceptual distance)
-    lpips_map = lpips_model(img1, img2)  # Output shape: [B, 1, H', W']
-    
-    # 2. Resize the mask to match the LPIPS output resolution
-    mask_resized = F.interpolate(
-        mask, 
-        size=lpips_map.shape[-2:], 
-        mode='bilinear',
-        align_corners=False
-    )
-    
-    # 3. Optional: Smooth boundary edges (Gaussian-like blur via AvgPool)
-    if smooth_boundary:
-        mask_smoothed = F.avg_pool2d(
-            F.pad(mask_resized, (2, 2, 2, 2), mode='replicate'),
-            kernel_size=5, stride=1
-        )
-    else:
-        mask_smoothed = mask_resized
-    
-    # 4. Mask-weighted summation
-    weighted_sum = (lpips_map * mask_smoothed).sum(dim=(2, 3))
-    mask_sum = mask_smoothed.sum(dim=(2, 3)) + 1e-8
-    
-    # 5. Return normalized LPIPS score
-    return (weighted_sum / mask_sum).mean()
 
 
 def compute_spatial_lpips_batch(lpips_model, reference, samples, mask, smooth_boundary=True):
@@ -179,4 +121,4 @@ def compute_spatial_lpips_batch(lpips_model, reference, samples, mask, smooth_bo
     
     lpips_scores = (weighted_sum / mask_sum).squeeze(1)  # [N]
     
-    return lpips_scores
+    return lpips_scores

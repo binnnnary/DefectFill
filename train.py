@@ -8,9 +8,9 @@ import time
 from torch.optim import AdamW
 from tqdm import tqdm
 from diffusers import DDPMScheduler
-from model import DefectFillModel, USE_MODELSCOPE
+from model import DefectFillModel
 from data_loader import get_data_loaders
-from utils import save_checkpoint, load_checkpoint
+from utils import save_checkpoint
 # TensorBoard support
 from torch.utils.tensorboard import SummaryWriter
 import datetime
@@ -43,7 +43,6 @@ def train(args):
     log_file.write(f"Lambda obj: {args.lambda_obj}\n")
     log_file.write(f"Lambda attn: {args.lambda_attn}\n")
     log_file.write(f"Alpha (obj branch bg weight): {args.alpha}\n")
-    log_file.write(f"Gradient accumulation steps: {args.gradient_accumulation_steps}\n")
     log_file.write(f"Random seed: {args.seed}\n")
     log_file.write(f"{'='*60}\n\n")
     
@@ -59,7 +58,6 @@ def train(args):
         "alpha": args.alpha,
         "batch_size": args.batch_size,
         "max_train_steps": args.max_train_steps,
-        "gradient_accumulation_steps": args.gradient_accumulation_steps,
         "lora_rank": args.lora_rank,
         "lora_alpha": args.lora_alpha,
         "text_encoder_lr": args.text_encoder_lr,
@@ -70,12 +68,7 @@ def train(args):
         # [논문 반영] 추가 설정
         "lora_dropout": args.lora_dropout,
         "placeholder_token": args.placeholder_token,
-        "use_new_token": args.use_new_token,
-        "train_ratio": args.train_ratio,
-        "split_seed": args.split_seed,
-        "resize_to_target": args.resize_to_target,
-        "mixed_precision": args.mixed_precision,
-        "data_layout": args.data_layout
+        "data_split": "mvtec test/<type> sorted by filename, first N//3 for training"
     }
     config_path = os.path.join(args.output_dir, "train_config.json")
     with open(config_path, "w") as f:
@@ -86,26 +79,16 @@ def train(args):
     writer = SummaryWriter(tensorboard_dir)
     
     # Load data
-    train_loader, test_loader = get_data_loaders(
+    train_loader = get_data_loaders(
         root_dir=args.data_dir,
         object_class=args.object_class,
         batch_size=args.batch_size,
         defect_type=args.defect_type,
-        dilate_mask=args.dilate_mask,
-        mask_kernel_size=args.mask_kernel_size,
-        train_ratio=args.train_ratio,
-        split_seed=args.split_seed,
-        resize_to_target=args.resize_to_target,
-        layout=args.data_layout,
         num_workers=args.num_workers
     )
 
     # [논문 반영] 학습 가중치는 float32로 로드 (초안: fp16 가중치 그대로 AdamW 학습 → 수치 불안정)
-    # 메모리/속도가 필요하면 --mixed_precision fp16/bf16 으로 autocast 사용
     weight_dtype = torch.float32
-    use_autocast = args.mixed_precision != "no" and device.type == "cuda"
-    autocast_dtype = torch.bfloat16 if args.mixed_precision == "bf16" else torch.float16
-    scaler = torch.amp.GradScaler("cuda", enabled=(args.mixed_precision == "fp16" and device.type == "cuda"))
 
     # Initialize model
     model = DefectFillModel(
@@ -115,8 +98,7 @@ def train(args):
         seed=args.seed,
         placeholder_token=args.placeholder_token,
         lora_dropout=args.lora_dropout,
-        torch_dtype=weight_dtype,
-        use_new_token=args.use_new_token
+        torch_dtype=weight_dtype
     )
     
     # Set up optimizers with specific learning rates for Text Encoder and UNet
@@ -131,36 +113,18 @@ def train(args):
     # Save original LRs for warmup calculation
     base_lrs = [args.text_encoder_lr, args.unet_lr]
     
-    # Set up noise scheduler (handling ModelScope vs HuggingFace)
+    # Set up noise scheduler
     hf_model_id = "sd2-community/stable-diffusion-2-inpainting"
-    if USE_MODELSCOPE:
-        try:
-            from modelscope import snapshot_download
-            print(f"[ModelScope] Downloading scheduler: {hf_model_id}")
-            local_model_path = snapshot_download(hf_model_id)
-            noise_scheduler = DDPMScheduler.from_pretrained(local_model_path, subfolder="scheduler")
-        except ImportError:
-            print("[Warning] modelscope not installed, falling back to HuggingFace...")
-            noise_scheduler = DDPMScheduler.from_pretrained(hf_model_id, subfolder="scheduler")
-    else:
-        noise_scheduler = DDPMScheduler.from_pretrained(hf_model_id, subfolder="scheduler")
-    
-    # Resume from checkpoint if specified
-    start_step = 0
-    if args.resume_from:
-        start_step = load_checkpoint(model, optimizer, args.resume_from)
-        print(f"Resuming from step {start_step}")
-        log_file.write(f"Resuming from step {start_step}\n")
+    noise_scheduler = DDPMScheduler.from_pretrained(hf_model_id, subfolder="scheduler")
     
     # Set models to training mode
     model.pipeline.unet.train()
     model.pipeline.text_encoder.train()
     
     total_steps = args.max_train_steps
-    progress_bar = tqdm(range(start_step, total_steps), desc="Training Progress")
+    progress_bar = tqdm(range(total_steps), desc="Training Progress")
     
-    global_step = start_step
-    accumulation_step = 0
+    global_step = 0
     
     while global_step < total_steps:
         for batch in train_loader:
@@ -169,38 +133,10 @@ def train(args):
                 
             # Move data to device
             # [초안] dtype=torch.float16 → [논문 반영] weight_dtype(float32)
-            images = batch["image"].to(device, dtype=weight_dtype)
-            masks = batch["mask"].to(device, dtype=weight_dtype)
-            backgrounds = batch["background"].to(device, dtype=weight_dtype)
-            adjusted_masks = batch["adjusted_mask"].to(device, dtype=weight_dtype)
-            is_defect = batch["is_defect"]
-            
-            # Ensure we only process defective samples
-            defect_samples = torch.nonzero(is_defect).squeeze(1)
-            if len(defect_samples) == 0:
-                continue  # Skip batch if no defects present
-                
-            # Extract defect-only samples
-            defect_images = images[defect_samples]
-            defect_masks = masks[defect_samples]
-            defect_backgrounds = backgrounds[defect_samples]
-            defect_adjusted_masks = adjusted_masks[defect_samples]
-            object_classes = [batch["object_class"][i] for i in defect_samples]
-            
-            # Extract defect type from file path for specific prompting
-            defect_types = []
-            for i in defect_samples:
-                if hasattr(train_loader.dataset, 'images') and i < len(train_loader.dataset.images):
-                    img_path = train_loader.dataset.images[i]
-                    parts = img_path.split(os.sep)
-                    for j, part in enumerate(parts):
-                        if part == "defective" and j + 1 < len(parts):
-                            defect_types.append(parts[j + 1])
-                            break
-                    else:
-                        defect_types.append("defect")
-                else:
-                    defect_types.append("defect")
+            # 데이터셋은 결함 image-mask 쌍만 담고 있음
+            defect_images = batch["image"].to(device, dtype=weight_dtype)
+            defect_masks = batch["mask"].to(device, dtype=weight_dtype)
+            object_classes = list(batch["object_class"])
             
             # Learning rate warmup
             if global_step < args.lr_warmup_steps:
@@ -212,12 +148,9 @@ def train(args):
             if hasattr(model, 'attention_maps'):
                 model.attention_maps = {}
 
-            autocast_ctx = torch.autocast(device_type="cuda", dtype=autocast_dtype, enabled=use_autocast)
-            autocast_ctx.__enter__()
-
             # ========== PHASE 1: Defect Branch (Defect Texture Learning) ==========
             # Using <defect> learnable token for concept isolation
-            defect_prompts = [f"A photo of {model.placeholder_token}" for _ in range(len(defect_samples))]
+            defect_prompts = [f"A photo of {model.placeholder_token}" for _ in range(defect_images.shape[0])]
             text_embeddings = model.get_text_embeddings(defect_prompts, enable_grad=True)
             
             # Latent space processing
@@ -314,8 +247,6 @@ def train(args):
 
             # Total Loss Calculation
             total_loss = args.lambda_defect * defect_loss + args.lambda_obj * object_loss + args.lambda_attn * attention_loss
-            total_loss = total_loss / args.gradient_accumulation_steps
-            autocast_ctx.__exit__(None, None, None)
             
             # NaN Check
             if torch.isnan(total_loss):
@@ -324,36 +255,29 @@ def train(args):
                 optimizer.zero_grad()
                 continue
             
-            # [초안] total_loss.backward()
-            scaler.scale(total_loss).backward()  # fp16 autocast가 아니면 scaler는 no-op
-            accumulation_step += 1
-
             # Optimization step
-            if accumulation_step >= args.gradient_accumulation_steps:
-                # [초안] optimizer.step()
-                scaler.step(optimizer)
-                scaler.update()
-                optimizer.zero_grad()
-                accumulation_step = 0
-                
-                progress_bar.update(1)
-                global_step += 1
-                
-                # Logging and TensorBoard updates
-                writer.add_scalar("Loss/Defect", defect_loss.item(), global_step)
-                writer.add_scalar("Loss/Object", object_loss.item(), global_step)
-                writer.add_scalar("Loss/Attention", attention_loss.item(), global_step)
-                writer.add_scalar("Loss/Total", total_loss.item() * args.gradient_accumulation_steps, global_step)
-                
-                if global_step % 10 == 0:
-                    for i, param_group in enumerate(optimizer.param_groups):
-                        writer.add_scalar(f"LearningRate/group{i}", param_group["lr"], global_step)
-                
-                # Periodic checkpointing
-                if global_step % args.save_steps == 0 or global_step == total_steps:
-                    checkpoint_path = os.path.join(checkpoints_dir, f"checkpoint_{global_step}.pt")
-                    save_checkpoint(model, optimizer, global_step, checkpoint_path)
-                    log_file.write(f"Checkpoint saved at step {global_step}\n")
+            total_loss.backward()
+            optimizer.step()
+            optimizer.zero_grad()
+            
+            progress_bar.update(1)
+            global_step += 1
+            
+            # Logging and TensorBoard updates
+            writer.add_scalar("Loss/Defect", defect_loss.item(), global_step)
+            writer.add_scalar("Loss/Object", object_loss.item(), global_step)
+            writer.add_scalar("Loss/Attention", attention_loss.item(), global_step)
+            writer.add_scalar("Loss/Total", total_loss.item(), global_step)
+            
+            if global_step % 10 == 0:
+                for i, param_group in enumerate(optimizer.param_groups):
+                    writer.add_scalar(f"LearningRate/group{i}", param_group["lr"], global_step)
+            
+            # Periodic checkpointing
+            if global_step % args.save_steps == 0 or global_step == total_steps:
+                checkpoint_path = os.path.join(checkpoints_dir, f"checkpoint_{global_step}.pt")
+                save_checkpoint(model, optimizer, global_step, checkpoint_path)
+                log_file.write(f"Checkpoint saved at step {global_step}\n")
 
     # Save final model
     final_checkpoint_path = os.path.join(checkpoints_dir, "checkpoint_final.pt")
@@ -368,7 +292,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Train DefectFill model")
     
     # Paths
-    parser.add_argument("--data_dir", type=str, required=True, help="Path to MVTec AD dataset")
+    parser.add_argument("--data_dir", type=str, required=True, help="MVTec AD 원본 루트 (<root>/<obj>/test, ground_truth, train/good)")
     parser.add_argument("--object_class", type=str, required=True, help="Object class to train on")
     parser.add_argument("--output_dir", type=str, default="./output", help="Directory to save models")
     
@@ -381,7 +305,7 @@ if __name__ == "__main__":
     # Training Config
     parser.add_argument("--config_name", type=str, default="base", help="Experiment name (base/tex/obj)")
     parser.add_argument("--defect_type", type=str, default=None, help="Specific defect type to train on")
-    # [초안] default=2 (+ gradient_accumulation 2) → [논문 반영] batch size 4
+    # [논문 반영] batch size 4
     parser.add_argument("--batch_size", type=int, default=4)
     parser.add_argument("--lora_rank", type=int, default=8)
     parser.add_argument("--lora_alpha", type=int, default=16)
@@ -391,31 +315,14 @@ if __name__ == "__main__":
     parser.add_argument("--lr_warmup_steps", type=int, default=100)
     parser.add_argument("--save_steps", type=int, default=500)
     parser.add_argument("--seed", type=int, default=-1, help="-1 for timestamp-based seed")
-    parser.add_argument("--resume_from", type=str, default=None)
-    # [초안] default=2 → [논문 반영] 1 (batch 4를 한 번에)
-    parser.add_argument("--gradient_accumulation_steps", type=int, default=1)
-    parser.add_argument("--dilate_mask", type=str, default="False", help="Whether to dilate masks (True/False)")
-    parser.add_argument("--mask_kernel_size", type=int, default=3, help="Size of dilation kernel (must be odd, e.g. 3, 5, 7)")
 
     # [논문 반영] 추가 인자
     parser.add_argument("--lora_dropout", type=float, default=0.1, help="LoRA dropout (paper: 0.1)")
     parser.add_argument("--placeholder_token", type=str, default="sks", help="[V*] token (paper: 'sks')")
-    parser.add_argument("--use_new_token", action="store_true", help="초안 방식: 새 토큰 추가 (예: --placeholder_token '<defect>')")
-    parser.add_argument("--train_ratio", type=float, default=1/3, help="결함 쌍 중 학습 비율 (paper: 1/3, 1.0이면 전부 사용)")
-    parser.add_argument("--split_seed", type=int, default=0, help="train/held-out split seed (inference와 동일하게)")
-    parser.add_argument("--resize_to_target", type=str, default="True", help="모든 이미지를 512로 resize 후 augmentation (True/False)")
-    parser.add_argument("--data_layout", type=str, default="default", choices=["default", "flux_mvtec7"],
-                        help="데이터 폴더 구조 (data_loader.MVTecDefectDataset 참고)")
     parser.add_argument("--num_workers", type=int, default=4)
-    parser.add_argument("--mixed_precision", type=str, default="no", choices=["no", "fp16", "bf16"],
-                        help="no: fp32 학습, fp16/bf16: autocast")
 
     args = parser.parse_args()
 
-    # Helper to convert string "True" to boolean
-    args.dilate_mask = args.dilate_mask.lower() == "true"
-    args.resize_to_target = args.resize_to_target.lower() == "true"
-    
     # Seed setup
     if args.seed == -1:
         args.seed = generate_seed_from_timestamp()

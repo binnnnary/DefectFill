@@ -1,35 +1,61 @@
 import os
 import cv2
 import numpy as np
-import torch
 import albumentations as A
 from torch.utils.data import Dataset, DataLoader
 from albumentations.pytorch import ToTensorV2
-import random
 
 
 IMAGE_EXTS = ('.png', '.jpg', '.jpeg')
 
+# MVTec AD 원본 폴더 구조
+#   <root>/<obj>/train/good/NNN.png                    정상 이미지 (생성 입력)
+#   <root>/<obj>/test/<type>/NNN.png                   결함 이미지 ('good' 제외)
+#   <root>/<obj>/ground_truth/<type>/NNN_mask.png      결함 마스크
 
-def split_defect_files(img_files, train_ratio=1/3, seed=0):
+
+def list_images(directory):
+    """이미지 파일명을 정렬해서 반환 (Thumbs.db, readme.txt 등 이미지가 아닌 파일과 숨김 파일 제외)"""
+    if not os.path.isdir(directory):
+        return []
+    return sorted(f for f in os.listdir(directory)
+                  if f.lower().endswith(IMAGE_EXTS) and not f.startswith('.'))
+
+
+def get_good_dir(root_dir, object_class):
+    return os.path.join(root_dir, object_class, "train", "good")
+
+
+def get_defect_dirs(root_dir, object_class, defect_type):
+    """(결함 이미지 폴더, 마스크 폴더)"""
+    return (os.path.join(root_dir, object_class, "test", defect_type),
+            os.path.join(root_dir, object_class, "ground_truth", defect_type))
+
+
+def list_defect_types(root_dir, object_class):
+    """test/ 아래 결함 종류 목록 ('good' 제외)"""
+    test_dir = os.path.join(root_dir, object_class, "test")
+    if not os.path.isdir(test_dir):
+        return []
+    return sorted(d for d in os.listdir(test_dir)
+                  if d != "good" and os.path.isdir(os.path.join(test_dir, d)))
+
+
+def split_defect_files(img_files):
     """
     [논문 반영] Sec. 4 Dataset: 결함 image-mask 쌍의 1/3로 학습하고,
     나머지 2/3의 마스크는 정상 이미지에 적용해 생성(평가)에 사용.
 
-    Args:
-        img_files: 결함 이미지 파일명 리스트
-        train_ratio: 학습에 사용할 비율 (None 또는 >= 1.0 이면 전부 학습용)
-        seed: 분할 고정용 seed (학습/생성에서 같은 값을 써야 split이 일치)
+    파일명순 정렬 후 앞 N//3장을 학습, 나머지를 held-out으로 사용 (shuffle 없음, 내림).
+    AnomalyDiffusion 평가 코드의 split(test에서 앞 len//3 제외)과 같고,
+    기존 FLUX_mvtec7 학습 데이터와도 파일 단위로 일치함.
+
     Returns:
-        (train_files, heldout_files) - 각각 정렬된 리스트
+        (train_files, heldout_files)
     """
     files = sorted(img_files)
-    if train_ratio is None or train_ratio >= 1.0 or len(files) == 0:
-        return files, []
-    shuffled = files[:]
-    random.Random(seed).shuffle(shuffled)
-    n_train = max(1, int(round(len(files) * train_ratio)))
-    return sorted(shuffled[:n_train]), sorted(shuffled[n_train:])
+    n_train = len(files) // 3
+    return files[:n_train], files[n_train:]
 
 
 def find_mask_path(mask_dir, img_file):
@@ -43,186 +69,59 @@ def find_mask_path(mask_dir, img_file):
 
 
 class MVTecDefectDataset(Dataset):
-    def __init__(self, root_dir, object_class, split="train", transform=None, defect_type=None, dilate_mask=False, mask_kernel_size=3,
-                 train_ratio=None, split_seed=0, resize_to_target=True, target_size=512, layout="default"):
+    def __init__(self, root_dir, object_class, transform=None, defect_type=None, target_size=512):
         """
-        layout (데이터 폴더 구조):
-            "default":     <obj>/train/defective/<type>, <obj>/train/defective_masks/<type>, <obj>/test/good
-            "flux_mvtec7": <obj>/train/<type> (이미 1/3로 split된 학습 결함 이미지, 'good' 제외),
-                           <obj>/ground_truth/<type>/<name>_mask.png (전체 마스크), <obj>/train/good
-                           → split이 이미 되어 있으므로 train_ratio는 None(또는 1.0)으로 사용
-        [논문 반영 추가 인자]
-            train_ratio: 결함 쌍 중 학습에 쓸 비율 (논문: 1/3). None이면 초안처럼 전부 사용
-            split_seed: split 고정 seed
-            resize_to_target: True면 모든 이미지를 target_size로 resize한 뒤 augmentation
-                              (초안은 작은 이미지만 upscale, 큰 이미지는 512 patch를 crop → 전체 객체 맥락 손실)
-        """
-        """
+        MVTec AD 원본에서 학습용 결함 image-mask 쌍(각 결함 종류의 앞 1/3)을 로드합니다.
+
         Args:
-            root_dir (str): Directory with MVTec AD dataset
+            root_dir (str): MVTec AD 루트 (<root>/<obj>/test/<type> 구조)
             object_class (str): Object class (e.g., 'bottle', 'cable', etc.)
-            split (str): 'train' or 'test'
             transform: Optional transform to be applied
-            defect_type (str): Specific defect type to load (e.g., 'broken_large'). 
-                              If None, loads all defect types.
+            defect_type (str): 특정 결함 종류만 로드 (e.g., 'broken_large'). None이면 전체
+            target_size (int): 모든 이미지를 이 크기로 resize한 뒤 augmentation
         """
-        # Ensure path uses correct operating system format
         self.root_dir = os.path.normpath(root_dir)
         self.object_class = object_class
-        self.split = split
         self.transform = transform
-        self.target_defect_type = defect_type
-        self.dilate_mask = dilate_mask
-        self.mask_kernel_size = mask_kernel_size
-        self.train_ratio = train_ratio
-        self.split_seed = split_seed
-        self.resize_to_target = resize_to_target
         self.target_size = target_size
-        self.layout = layout
 
-        # 레이아웃별 디렉터리 (상대 경로 조각)
-        if layout == "flux_mvtec7":
-            self.defect_subdir = ("train",)
-            self.mask_subdir = ("ground_truth",)
-            self.good_subdir = ("train", "good")
-            self.excluded_types = {"good"}
-        elif layout == "default":
-            self.defect_subdir = ("train", "defective")
-            self.mask_subdir = ("train", "defective_masks")
-            self.good_subdir = ("test", "good")
-            self.excluded_types = set()
+        print(f"Initializing Dataset: root_dir={self.root_dir}, object_class={object_class}")
+
+        all_defect_types = list_defect_types(self.root_dir, object_class)
+        if not all_defect_types:
+            raise FileNotFoundError(
+                f"결함 종류를 찾을 수 없습니다: {os.path.join(self.root_dir, object_class, 'test')} "
+                f"(MVTec AD 원본 구조인지 확인하세요)")
+        if defect_type is None:
+            self.defect_types = all_defect_types
+        elif defect_type in all_defect_types:
+            self.defect_types = [defect_type]
         else:
-            raise ValueError(f"Unknown layout: {layout}")
-        
-        print(f"Initializing Dataset: root_dir={self.root_dir}, object_class={object_class}, split={split}")
-        if defect_type:
-            print(f"Target defect type: {defect_type}")
-        
-        # Identify defect types
-        self.defect_types = []
-        if split == "train":
-            # [초안] defect_path = os.path.join(self.root_dir, object_class, "train", "defective")
-            defect_path = os.path.join(self.root_dir, object_class, *self.defect_subdir)
-            print(f"Searching for defect types in: {defect_path}")
-            if os.path.exists(defect_path):
-                all_defect_types = sorted([d for d in os.listdir(defect_path)
-                                           if os.path.isdir(os.path.join(defect_path, d)) and d not in self.excluded_types])
-                
-                # If a specific type is requested, only use that
-                if defect_type and defect_type in all_defect_types:
-                    self.defect_types = [defect_type]
-                    print(f"Using specified defect type: {self.defect_types}")
-                elif defect_type:
-                    print(f"Warning: Requested defect type '{defect_type}' not found. Available: {all_defect_types}")
-                    self.defect_types = all_defect_types
-                else:
-                    self.defect_types = all_defect_types
-                print(f"Found defect types: {self.defect_types}")
-            else:
-                print(f"Warning: Directory does not exist {defect_path}")
-                
-                # Debugging helper: Check parent directory
-                parent_dir = os.path.dirname(defect_path)
-                if os.path.exists(parent_dir):
-                    print(f"Parent directory {parent_dir} exists, containing: {os.listdir(parent_dir)}")
-                
-                if os.path.exists(self.root_dir):
-                    root_contents = os.listdir(self.root_dir)
-                    print(f"Root {self.root_dir} exists, containing: {root_contents[:5]}... ({len(root_contents)} items total)")
+            raise ValueError(f"결함 종류 '{defect_type}'가 없습니다. 사용 가능: {all_defect_types}")
+        print(f"Defect types: {self.defect_types}")
 
-        # Load image and mask paths
         self.images = []
         self.masks = []
-        
-        # Handle Test Split (only loads the 'good' directory for anomaly detection baselines)
-        if split == "test":
-            # [초안] good_dir = os.path.join(self.root_dir, object_class, "test", "good")
-            good_dir = os.path.join(self.root_dir, object_class, *self.good_subdir)
-            print(f"Loading test set from: {good_dir}")
-            if os.path.exists(good_dir):
-                good_files = sorted([f for f in os.listdir(good_dir) if f.endswith(('.png', '.jpg', '.jpeg'))])
-                print(f"Found {len(good_files)} 'good' samples in test set")
-                
-                for good_file in good_files:
-                    self.images.append(os.path.join(good_dir, good_file))
-                    # Masks are generated randomly for good images during training/inference
-                    self.masks.append(None)
-            else:
-                print(f"Warning: Test directory not found {good_dir}")
-                
-        # Load Defect Images (Train Split)
-        else:
-            for defect_type in self.defect_types:
-                # [초안] img_dir = os.path.join(self.root_dir, object_class, "train", "defective", defect_type)
-                # [초안] mask_dir = os.path.join(self.root_dir, object_class, "train", "defective_masks", defect_type)
-                img_dir = os.path.join(self.root_dir, object_class, *self.defect_subdir, defect_type)
-                mask_dir = os.path.join(self.root_dir, object_class, *self.mask_subdir, defect_type)
-                
-                print(f"Processing defect: {defect_type}")
-                print(f"  Images: {img_dir}")
-                print(f"  Masks:  {mask_dir}")
-                
-                if os.path.exists(img_dir) and os.path.exists(mask_dir):
-                    img_files = sorted([f for f in os.listdir(img_dir) if f.endswith(('.png', '.jpg', '.jpeg'))])
-                    print(f"  Found {len(img_files)} image files")
+        for dtype_name in self.defect_types:
+            img_dir, mask_dir = get_defect_dirs(self.root_dir, object_class, dtype_name)
+            img_files = list_images(img_dir)
+            train_files, heldout_files = split_defect_files(img_files)
+            print(f"  {dtype_name}: {len(img_files)}장 → 학습 {len(train_files)} / held-out {len(heldout_files)} (생성용 마스크)")
 
-                    # [논문 반영] 1/3 학습 split
-                    if self.train_ratio is not None and self.train_ratio < 1.0:
-                        img_files, heldout_files = split_defect_files(img_files, self.train_ratio, self.split_seed)
-                        print(f"  Split (train_ratio={self.train_ratio:.3f}, seed={self.split_seed}): "
-                              f"{len(img_files)} train / {len(heldout_files)} held-out (생성용 마스크)")
-                    
-                    matched = 0
-                    for img_file in img_files:
-                        img_path = os.path.join(img_dir, img_file)
-                        
-                        # Convention: mask is base_name + _mask.png
-                        base_name = os.path.splitext(img_file)[0]
-                        mask_file = f"{base_name}_mask.png"
-                        mask_path = os.path.join(mask_dir, mask_file)
-                        
-                        # Fallback for alternative mask naming patterns
-                        if not os.path.exists(mask_path):
-                            possible_masks = [f for f in os.listdir(mask_dir) if base_name in f]
-                            if possible_masks:
-                                mask_path = os.path.join(mask_dir, possible_masks[0])
-                            else:
-                                print(f"  Warning: No mask found for {img_file}, skipping")
-                                continue
-                        
-                        self.images.append(img_path)
-                        self.masks.append(mask_path)
-                        matched += 1
-                    
-                    print(f"  Successfully paired {matched} image-mask sets")
-        
-        print(f"Total loaded: {len(self.images)} {split} images")
+            for img_file in train_files:
+                mask_path = find_mask_path(mask_dir, img_file) if os.path.isdir(mask_dir) else None
+                if mask_path is None:
+                    print(f"  Warning: No mask found for {dtype_name}/{img_file}, skipping")
+                    continue
+                self.images.append(os.path.join(img_dir, img_file))
+                self.masks.append(mask_path)
+
+        print(f"Total loaded: {len(self.images)} train image-mask pairs")
         if len(self.images) == 0:
-            print("Warning: Dataset is empty!")
+            raise RuntimeError("학습할 결함 image-mask 쌍이 없습니다 (결함 이미지가 3장 미만이면 1/3 split 결과가 0장).")
 
     def __len__(self):
         return len(self.images)
-    
-    def generate_random_mask(self, image_size):
-        """Generate random rectangular masks for object loss (integrity learning)"""
-        mask = np.zeros(image_size, dtype=np.float32)
-        num_rectangles = 30
-        
-        h, w = image_size
-        for _ in range(num_rectangles):
-            # Rectangle size between 3% and 25% of image dimensions
-            min_size = int(min(h, w) * 0.03)
-            max_size = int(min(h, w) * 0.25)
-            
-            rect_h = np.random.randint(min_size, max_size)
-            rect_w = np.random.randint(min_size, max_size)
-            
-            y = np.random.randint(0, h - rect_h)
-            x = np.random.randint(0, w - rect_w)
-            
-            mask[y:y+rect_h, x:x+rect_w] = 1.0
-            
-        return mask
     
     def __getitem__(self, idx):
         img_path = self.images[idx]
@@ -232,45 +131,18 @@ class MVTecDefectDataset(Dataset):
         image = cv2.imread(img_path)
         image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
         
-        # Load ground truth mask or generate a random one
-        if mask_path is not None:
-            mask = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
-            
-            # Dilate mask (only if enabled)
-            if self.dilate_mask:
-                # Ensure kernel size is odd, otherwise OpenCV crashes
-                k_size = self.mask_kernel_size if self.mask_kernel_size % 2 == 1 else self.mask_kernel_size + 1
-                
-                kernel = np.ones((k_size, k_size), np.uint8)
-                mask = cv2.dilate(mask, kernel, iterations=1)
-
-            mask = mask.astype(np.float32) / 255.0  # Normalize to [0, 1]
-        else:
-            mask = self.generate_random_mask((image.shape[0], image.shape[1]))
+        # Load ground truth mask
+        mask = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
+        mask = mask.astype(np.float32) / 255.0  # Normalize to [0, 1]
         
-        # --- NEW CODE START: SMART RESIZING ---
         h, w = image.shape[:2]
         target_size = self.target_size
 
         # [논문 반영] 모든 이미지를 target_size로 resize (이후 x[1.0, 1.125] scale + 원래 크기로 crop)
-        if self.resize_to_target:
-            if (h, w) != (target_size, target_size):
-                interp = cv2.INTER_AREA if (h > target_size or w > target_size) else cv2.INTER_CUBIC
-                image = cv2.resize(image, (target_size, target_size), interpolation=interp)
-                mask = cv2.resize(mask, (target_size, target_size), interpolation=cv2.INTER_NEAREST)
-
-        # [초안] smart resizing (resize_to_target=False일 때만 사용)
-        # Case 1: Image is too small (e.g., 400x400) -> Upscale it
-        elif h < target_size or w < target_size:
-            # Use INTER_CUBIC to keep lines as sharp as possible
-            image = cv2.resize(image, (target_size, target_size), interpolation=cv2.INTER_CUBIC)
-            if mask is not None:
-                # Use NEAREST for masks to avoid creating gray pixels at edges
-                mask = cv2.resize(mask, (target_size, target_size), interpolation=cv2.INTER_NEAREST)
-        
-        # Case 2: Image is large (1024x1024) -> Do nothing here! 
-        # The RandomCrop in the transform will handle it, preserving full detail.
-        # --- NEW CODE END ---
+        if (h, w) != (target_size, target_size):
+            interp = cv2.INTER_AREA if (h > target_size or w > target_size) else cv2.INTER_CUBIC
+            image = cv2.resize(image, (target_size, target_size), interpolation=interp)
+            mask = cv2.resize(mask, (target_size, target_size), interpolation=cv2.INTER_NEAREST)
 
         # Apply Albumentations transformations
         if self.transform:
@@ -278,71 +150,29 @@ class MVTecDefectDataset(Dataset):
             image = augmented['image']
             mask = augmented['mask']
         
-        # Create background (masked image) for the inpainting input: I * (1 - M)
-        background = image * (1 - mask)
-        
-        # Adjusted mask used for Object Loss calculation
-        adjusted_mask = mask + 0.3 * (1 - mask) if mask_path is None else mask
-        
         return {
             'image': image,
             'mask': mask,
-            'background': background,
-            'adjusted_mask': adjusted_mask,
-            'is_defect': mask_path is not None,
             'object_class': self.object_class
         }
 
-def get_data_loaders(root_dir, object_class, batch_size=4, defect_type=None, dilate_mask=False, mask_kernel_size=3,
-                     train_ratio=1/3, split_seed=0, resize_to_target=True, layout="default", num_workers=4):
-    """Creates training and testing DataLoaders with preprocessing pipelines
-
-    [논문 반영] train_ratio=1/3 (Sec. 4), resize_to_target=True
-    layout="flux_mvtec7"이면 학습 이미지가 이미 1/3로 split되어 있으므로 train_ratio를 무시합니다.
-    """
-    if layout == "flux_mvtec7" and train_ratio is not None and train_ratio < 1.0:
-        print(f"[layout=flux_mvtec7] train split이 이미 되어 있어 train_ratio={train_ratio:.3f}를 무시합니다.")
-        train_ratio = None
-    
+def get_data_loaders(root_dir, object_class, batch_size=4, defect_type=None, num_workers=4):
+    """Creates the training DataLoader with preprocessing pipeline (MVTec AD 원본, 결함 쌍의 앞 1/3)"""
     # Training pipeline: Includes random scaling for better generalization
     train_transform = A.Compose([
         A.RandomScale(scale_limit=(0.0, 0.125), p=1.0),  # Random scale between 1.0 and 1.125
         A.RandomCrop(height=512, width=512),
         A.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
         ToTensorV2()
-    ], additional_targets={'mask': 'mask', 'background': 'image', 'adjusted_mask': 'mask'})
-    
-    # Test pipeline: Simple resize and normalize
-    test_transform = A.Compose([
-        A.Resize(512, 512),
-        A.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
-        ToTensorV2()
-    ], additional_targets={'mask': 'mask', 'background': 'image', 'adjusted_mask': 'mask'})
+    ])
     
     train_dataset = MVTecDefectDataset(
         root_dir=root_dir,
         object_class=object_class,
-        split="train",
         transform=train_transform,
-        defect_type=defect_type,
-        dilate_mask=dilate_mask,
-        mask_kernel_size=mask_kernel_size,
-        train_ratio=train_ratio,
-        split_seed=split_seed,
-        resize_to_target=resize_to_target,
-        layout=layout
+        defect_type=defect_type
     )
 
-    test_dataset = MVTecDefectDataset(
-        root_dir=root_dir,
-        object_class=object_class,
-        split="test",
-        transform=test_transform,
-        dilate_mask=dilate_mask,
-        mask_kernel_size=mask_kernel_size,
-        layout=layout
-    )
-    
     # 결함 이미지 수가 batch_size보다 적으면(예: wood/color 2장) 복원 추출로 batch를 채움
     train_sampler = None
     if 0 < len(train_dataset) < batch_size:
@@ -359,12 +189,4 @@ def get_data_loaders(root_dir, object_class, batch_size=4, defect_type=None, dil
         pin_memory=True
     )
     
-    test_loader = DataLoader(
-        test_dataset,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=num_workers,
-        pin_memory=True
-    )
-    
-    return train_loader, test_loader
+    return train_loader

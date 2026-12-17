@@ -2,3 +2,15 @@ __pycache__/
 *.pyc
 .venv/
 outputs/
+
+# [추가] 사용자 요청(2026-12-17): 아래 경로는 git 추적 제외 (로컬 파일은 유지)
+MVTec2/
+backup/
+docs/
+scripts/
+step_200/
+triplet_results/
+CLAUDE.md
+evaluate.py
+requirements.txt
+visualize_results.py

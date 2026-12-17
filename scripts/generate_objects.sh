@@ -12,6 +12,7 @@
 #   CLAIM=1 (WORKERS 모드): 여러 GPU에서 같은 객체 목록으로 이 스크립트를 실행해도 작업 큐를 공유
 #                       ($OUT_ROOT/.claims/<obj>__<type> 디렉토리를 mkdir로 선점한 GPU만 해당 종류를 생성)
 #                       새로 시작할 때는 .claims를 먼저 지워야 함
+#   GUIDANCE=<float> (기본 7.5 = inference.py 기본값): classifier-free guidance scale. 논문에 값 없음
 #   --skip_existing + 결정적 생성 계획/seed 덕분에 TOTAL을 늘려 재실행하면 기존 출력은 유지하고 이어서 생성
 set -u
 
@@ -51,6 +52,7 @@ gen_type() {
         --num_samples 8 \
         --steps 50 \
         --seed 0 \
+        --guidance_scale "$GUIDANCE" \
         --skip_existing \
         >> "$out/stdout_$t.log" 2>&1
     local rc=$?
@@ -76,6 +78,7 @@ list_types() {
         echo "$obj $t $cnt"
     done
 }
+GUIDANCE="${GUIDANCE:-7.5}"
 
 gen_object() {
     local obj="$1"
@@ -109,6 +112,7 @@ gen_object() {
             --total_images "$cnt" \
             --num_samples 8 \
             --steps 50 \
+            --guidance_scale "$GUIDANCE" \
             --seed 0 \
             --skip_existing \
             > "$out/stdout_$t.log" 2>&1
@@ -137,6 +141,7 @@ if [ "$WORKERS" -gt 1 ]; then
     echo "[$(date '+%F %T')] all done" >> "$SUMMARY"
     exit 0
 fi
+echo "[$(date '+%F %T')] start: GPU=$GPU_ID TOTAL=$TOTAL SPLIT_MODE=$SPLIT_MODE PARALLEL=$PARALLEL GUIDANCE=$GUIDANCE OBJECTS=${OBJECTS[*]}" >> "$SUMMARY"
 for obj in "${OBJECTS[@]}"; do
     if [ "$PARALLEL" = "1" ]; then
         gen_object "$obj" &

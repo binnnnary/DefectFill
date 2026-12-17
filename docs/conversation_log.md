@@ -448,6 +448,106 @@ git 기록(`ca832c3 Added dataset`, 2026-02-13)과 폴더 내용, README를 확�
 
 ---
 
+> **[병합 메모]** 아래 Turn 26-NAS ~ 31-NAS는 같은 기간(2026-12-07~09) NAS 저장소(`~/Drive/DefectFill`)의 다른 세션에서 기록되어 원격에 먼저 푸시된 내용입니다. echo 서버 세션의 Turn 26 이후 기록과 번호가 겹쳐 `-NAS`를 붙여 그대로 보존했습니다.
+
+## Turn 26-NAS (2026-12-07)
+
+### 사용자
+> 생성 결과 보니까 굉장히 noisy해서, 학습이 잘 안된 것 같은데 코드에서 원인을 추려보자
+
+### Claude
+- 생성 결과 확인: 마스크 안이 결함이 아니라 색이 과포화된 무지개빛 artifact로 채워짐 (bottle, hazelnut, zipper 공통).
+- 진단 실험 (같은 이미지·마스크·seed, 조건만 바꿈). 이미지와 스크립트는 `outputs/diagnostics/noisy_generation/`에 저장.
+  - **guidance scale(CFG)이 주원인임을 확인함.** gs 1~2에서는 실제 결함처럼 자연스럽고, gs 4부터 색이 틀어지며, gs 7.5(초안 기본값)에서 무지개 artifact가 생김. hazelnut/crack, zipper/broken_teeth 모두 같음.
+  - 학습 step이 진행될수록(500 → 1000 → final) 같은 gs에서도 과포화가 심해짐. 개념이 강하게 학습될수록 CFG가 그 차이를 증폭함.
+  - fp16과 fp32 결과가 동일하므로 정밀도 문제는 아님. LoRA를 끈 base 모델은 gs 7.5에서도 깨지지 않으므로 pipeline이나 attention processor 문제도 아님.
+  - checkpoint 로딩은 정상임 (lora_B 128/128 반영, NaN 없음). 학습 설정도 논문과 같음 (fp32, LR, 2000 step).
+  - 논문에는 guidance scale 언급이 없음. 7.5는 초안이 정한 값임.
+- 부수 발견: `model.compute_masked_mse`가 분자는 latent 4채널을 모두 더하고 분모는 1채널 마스크 합으로 나눔.
+  - 그래서 L_def·L_obj가 원소별 MSE의 4배로 계산됨.
+  - Adam이라 학습 속도 영향은 작지만, L_attn(0.05)의 상대 가중치가 사실상 1/4로 줄어듦.
+- 수정 제안: (1) 생성 guidance scale을 1~2로 낮춤 (가장 큰 효과), (2) masked MSE 정규화를 채널 평균으로 고침. 사용자 확인 후 적용하기로 함.
+
+---
+
+## Turn 27-NAS (2026-12-07)
+
+### 사용자
+> 혹시 학습시에는 gs가 몇으로 설정됐었어? 그리고 논문에는 gs 몇으로 나왔는지 알려줘
+
+### Claude
+- 학습에는 gs라는 설정이 없음. CFG는 생성(sampling) 단계에서만 쓰는 값임.
+  - `train.py`에는 guidance 관련 코드가 없음.
+  - 학습은 항상 조건부 프롬프트("A photo of sks", "A [obj] with sks")로만 진행됨. CFG 학습에 흔히 쓰는 빈 프롬프트 dropout도 없음.
+  - gs는 `model.generate()` 기본값 7.5, `inference.py`의 `--guidance_scale` 기본값 7.5로 생성할 때만 적용됨.
+- 논문(본문과 Appendix)에는 guidance scale 값이 나오지 않음.
+  - "guidance"는 Related Work의 CLiC "cross-attention guidance [5]" 한 곳뿐이고, CFG와는 다른 개념임.
+  - 생성 설정으로 명시된 것은 "DDIM scheduler with 50 denoising steps"뿐임.
+  - 따라서 7.5는 초안 코드가 정한 값(diffusers 기본값과 같음)임.
+
+---
+
+## Turn 28-NAS (2026-12-07)
+
+### 사용자
+> gs 1, 1.5, 2로 비교 생성 돌려줘. 그리고 너가 원인 찾을 때 어떤 거 어떤 거 시도했었는지 기록해놔줘 나중에 보고서 작성해야 해
+
+> 생성 10장씩만 해줘 100장 안해도 돼
+
+### Claude
+- `scripts/generate_objects.sh`에 `GUIDANCE` 환경변수를 추가함 (`--guidance_scale`로 전달, 기본 7.5).
+- `scripts/prepare_anodiff_eval.py`에 `--limit N`을 추가하고, `scripts/eval_quality.sh`에서 `PREP_LIMIT=N`으로 넘김.
+- `scripts/compare_guidance.sh <GPU> <GS> <N> <objs...>` 추가: gs별 생성 → 변환 → KID(all/heldout)·IC-LPIPS 측정.
+  - `GS=baseline`이면 생성 없이 기존 gs 7.5 결과의 앞 N장(같은 seed·마스크)을 측정함.
+- 실행: gs 1 → GPU 0, gs 1.5 → GPU 1, gs 2 → GPU 2, baseline(7.5) → GPU 3. 대상은 bottle, hazelnut, zipper. 결과 `outputs/guidance_compare/gs*/`.
+  - 종류별 100장으로 시작했다가 사용자 요청으로 중지하고 10장으로 재시작함. 이미 만든 이미지는 번호가 같아 재사용함. baseline의 100장 측정 중간 결과는 삭제함.
+- 원인 분석 기록을 `docs/reports/noisy_generation_diagnosis.md`로 작성함.
+  - 내용: 증상, 설정, 가설 6개, 진단 9가지(방법·결과·판단), 결론 표, 후속 조치.
+  - 그림은 `docs/reports/figures/noisy_generation/`, 진단 스크립트는 `docs/reports/scripts/`에 넣어 git에 포함함.
+
+---
+
+## Turn 29-NAS (2026-12-07)
+
+### 사용자
+> 진행상황 말해줘
+
+### Claude
+- 17:13 기준 gs 1 / 1.5 / 2 모두 bottle의 3번째 결함 종류(contamination)를 생성 중임 (14종 중 3번째).
+  - 장당 약 9초, 종류당 약 1.5분 → 생성과 측정까지 약 20~25분 남음.
+- baseline(gs 7.5, 종류별 10장) 측정 완료. KID 수치는 1000장일 때와 비슷함.
+  - KID all: bottle 77.2 / hazelnut 105.1 / zipper 289.7
+  - KID heldout: 76.0 / 95.6 / 285.4
+  - IC-LPIPS: 0.162 / 0.344 / 0.263
+
+---
+
+## Turn 30-NAS (2026-12-07)
+
+### 사용자
+> 생성 그냥 멈춰줘
+
+### Claude
+- gs 비교 생성을 모두 중지함 (`compare_guidance.sh`, `generate_objects.sh`, `inference.py` 프로세스 종료). 남은 프로세스 0개, 반쯤 저장된 파일 없음.
+- 중지 시점 생성량 (`outputs/guidance_compare/gs*/generated/`):
+  - 공통: bottle/broken_large 12장, broken_small 10장
+  - bottle/contamination: gs1 6장, gs1.5 10장, gs2 7장
+  - hazelnut, zipper는 생성 전
+- 품질 측정(KID, IC-LPIPS)은 생성 뒤에 실행되도록 되어 있어 gs 1/1.5/2는 측정되지 않음. baseline(gs 7.5) 측정 결과만 있음.
+
+---
+
+## Turn 31-NAS (2026-12-09)
+
+### 사용자
+> 변경 내용 푸시해줘
+
+### Claude
+- 확인해 보니 `main`이 이미 `origin/main`과 같았음(Turn 30 커밋 `c48aafd`까지 push 완료). 커밋하지 않은 코드 변경은 없음(`DefectFill.pdf`는 추적하지 않는 파일).
+- 이번 턴의 로그만 커밋해서 `origin`(`binnnnary/DefectFill`, private)에 push함.
+
+---
+
 ## Turn 26 (2026-12-07)
 
 ### 사용자
@@ -957,6 +1057,21 @@ bottle 27.34/20.16/21.10, 0.128/0.119 · hazelnut 17.76/13.32/17.56, 0.310/0.293
   - cal `heldout`: 앞 1/3 제외, 나머지 2/3(test split)만 → 학습에 안 쓴 test 데이터와의 KID (논문 기준)
 - 확인: `cal_kid_edit.py`의 heldout은 파일 번호순 앞 `n//3`장을 제외하는데, 10개 객체 47개 종류 모두 FLUX_mvtec7 `train/<type>` 장수와 정확히 일치 (제외되는 이미지 = 학습 이미지).
 - `evaluate.py`도 test 2/3만으로 측정하려면 `--real_dir`를 FLUX_mvtec7 `test/<type>`로 바꿔 다시 실행 가능 (약 1.5시간) — 제안.
+
+---
+
+## Turn 52 (2026-12-17)
+
+### 사용자
+> git 동기화 해줘
+
+### Claude
+- 로컬 `~/DefectFill`은 사용자가 만든 커밋 `cec3e22`("echo defectfill")까지 반영되어 있었고, 원격 `origin/main`에는 NAS 세션의 커밋 6개(Turn 26~31, noisy generation 진단 보고서 `docs/reports/`, `scripts/compare_guidance.sh`, `GUIDANCE`/`PREP_LIMIT`/`--limit` 옵션)가 있어 갈라져 있었음 → `origin/main`을 merge.
+- 충돌 해결 (양쪽 모두 보존):
+  - `docs/conversation_log.md`: NAS 세션 Turn 26~31을 `Turn 26-NAS`~`31-NAS`로 표기해 echo 세션 Turn 26 앞에 삽입 (병합 메모 추가).
+  - `scripts/eval_quality.sh`: `SKIP_PREPARE` 분기 안에 `PREP_LIMIT` 옵션 포함.
+  - `scripts/generate_objects.sh`: `WORKERS`/`CLAIM` 큐와 `GUIDANCE` 옵션 모두 유지, `gen_type`에도 `--guidance_scale "$GUIDANCE"` 추가 (기본 7.5로 동작 동일).
+- 이 서버(echo)에는 GitHub 인증 정보가 없어 `git fetch`/`push`가 `Authentication failed`로 실패함 (`origin/main`은 이전에 받아둔 참조 사용). 커밋까지만 하고 push는 인증 설정 후 진행 필요.
 
 ---
 

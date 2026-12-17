@@ -1105,4 +1105,19 @@ bottle 27.34/20.16/21.10, 0.128/0.119 · hazelnut 17.76/13.32/17.56, 0.310/0.293
 
 ---
 
+## Turn 56 (2026-12-17)
+
+### 사용자
+> readme 더 간단하게 다시 작성해줘. 1. 데이터셋 준비 (mvtec) 2. 학습 3. 생성 4. evaluation - downstream task, kid, ic-lpips 5. 생성 결과 그림 조금. 이 순서대로 해볼 수 있게 명령어 정리해주고 환경 설정 어떻게 하는지 앞쪽에 추가해서, 간단하게 readme 다시 작성해줘
+>
+> readme만 영어로 바꿔주고, 마지막에 초안 따로 있다는 이야기 빼줘. 그리고 머지해줘
+
+### Claude
+(claude.ai 프로젝트 세션에서 작업)
+- `README.md`를 재현 순서대로 다시 작성 (영어): 0 환경(uv, `UV_PROJECT_ENVIRONMENT` 명시, 평가용 scikit-learn) → 1 MVTec split → 2 학습 → 3 생성(gs 3.0) → 4 평가(KID·IC-LPIPS, 다운스트림 생성만 / 생성+실제 1/3) → 5 결과(`ckpt_hazelnut.png`, gs 비교 표, 10개 객체 평균 표).
+- `scripts/prepare_mvtec_split.py` 추가: MVTec 원본에서 `--data_layout flux_mvtec7` 구조(train/<type> = test/<type> 파일 이름순 앞 len//3, test/<type> = 나머지, train/good, ground_truth symlink)를 만듦. AnomalyDiffusion 평가 코드와 같은 split 규칙. 가짜 폴더로만 동작 확인 (실제 MVTec 실행은 미확인).
+- `readme-rewrite` 브랜치에서 작업 후 `main`에 머지, push.
+
+---
+
 <!-- === LOG END === -->

@@ -16,9 +16,12 @@ OUT="${OUT:-$PROJECT_DIR/outputs/quality_eval/flux_mvtec7}"
 mkdir -p "$OUT"
 SUMMARY="$OUT/summary.log"
 
-"$PROJECT_DIR/.venv/bin/python" "$PROJECT_DIR/scripts/prepare_anodiff_eval.py" \
-    --gen_root "$GEN_ROOT" --out_root "$DATA_ROOT" --mvtec_path "$MVTEC" --objects "${OBJECTS[@]}" \
-    >> "$OUT/prepare.log" 2>&1 || { echo "prepare failed" >> "$SUMMARY"; exit 1; }
+# [추가] SKIP_PREPARE=1이면 symlink 준비를 건너뜀 (여러 평가가 동시에 돌 때 이미 준비된 링크를 다시 만들며 충돌하는 것 방지)
+if [ "${SKIP_PREPARE:-0}" != 1 ]; then
+    "$PROJECT_DIR/.venv/bin/python" "$PROJECT_DIR/scripts/prepare_anodiff_eval.py" \
+        --gen_root "$GEN_ROOT" --out_root "$DATA_ROOT" --mvtec_path "$MVTEC" --objects "${OBJECTS[@]}" \
+        >> "$OUT/prepare.log" 2>&1 || { echo "prepare failed" >> "$SUMMARY"; exit 1; }
+fi
 
 run() {
     local name="$1"; shift

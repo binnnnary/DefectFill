@@ -412,6 +412,15 @@ def inference(args):
         defect_output_dir = os.path.join(args.output_dir, args.defect_type)
         os.makedirs(defect_output_dir, exist_ok=True)
         
+        # [추가] 역순 생성: 다른 프로세스가 정순으로 생성 중인 종류를 뒤에서부터 도와 끝내기 위함
+        # (seed가 output_idx로 결정되므로 어느 프로세스가 만들어도 결과는 동일, --skip_existing과 함께 사용)
+        if getattr(args, "reverse_order", False):
+            generation_plan = list(generation_plan)[::-1]
+        # [추가] 샤딩: 생성 계획을 num_shards개로 나눠 shard_id번째만 처리 (여러 프로세스/GPU로 한 종류를 나눠 생성)
+        # 계획과 seed가 output_idx로 결정되므로 샤드를 나눠도 결과는 한 프로세스로 생성한 것과 동일
+        if getattr(args, "num_shards", 1) > 1:
+            generation_plan = list(generation_plan)[args.shard_id::args.num_shards]
+
         for good_idx, mask_idx, output_idx in tqdm(generation_plan, desc=f"Generating {args.defect_type}"):
             good_path = os.path.join(good_dir, good_files[good_idx])
             mask_path = os.path.join(mask_dir, mask_files[mask_idx])
@@ -538,6 +547,9 @@ if __name__ == "__main__":
     parser.add_argument("--data_layout", type=str, default="default", choices=["default", "flux_mvtec7"])
     parser.add_argument("--seed", type=int, default=0, help="생성 seed 기준값")
     parser.add_argument("--skip_existing", action="store_true", help="이미 생성된 출력은 건너뜀 (이어서 생성)")
+    parser.add_argument("--reverse_order", action="store_true", help="생성 계획을 역순으로 처리 (정순 프로세스와 같은 종류를 나눠 생성할 때)")
+    parser.add_argument("--num_shards", type=int, default=1, help="생성 계획을 나눌 샤드 수")
+    parser.add_argument("--shard_id", type=int, default=0, help="처리할 샤드 번호 (0 ~ num_shards-1)")
     parser.add_argument("--smart_crop", action="store_true", help="초안 방식 smart crop 사용 (기본: 전체 512 resize)")
 
     args = parser.parse_args()

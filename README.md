@@ -22,22 +22,21 @@ UV_PROJECT_ENVIRONMENT=$PWD/.venv uv pip install scikit-learn     # needed for d
 
 ## 1. Dataset (MVTec AD)
 
-Download and extract [MVTec AD](https://www.mvtec.com/company/research/datasets/mvtec-ad) (e.g., to `~/Data/mvtec`).
-Then build a split folder where each defect type uses **1/3 of the images for training and 2/3 for generation masks and testing** (symlinks only, so it takes almost no space).
-
-```bash
-.venv/bin/python scripts/prepare_mvtec_split.py --mvtec ~/Data/mvtec --out ~/Data/mvtec_split
-```
+Download and extract [MVTec AD](https://www.mvtec.com/company/research/datasets/mvtec-ad) (e.g., to `~/Data/mvtec`). The original folder structure is used directly; no preprocessing is needed.
 
 ```
-~/Data/mvtec_split/<obj>/
+~/Data/mvtec/<obj>/
 ├── train/good/            # normal images (generation backgrounds)
-├── train/<type>/          # first 1/3 of defect images (training)
-├── test/<type>/           # remaining 2/3 of defect images
-└── ground_truth/<type>/   # all masks (the 2/3 not used for training become generation masks)
+├── test/<type>/           # defect images
+└── ground_truth/<type>/   # defect masks (<name>_mask.png)
 ```
 
-The split rule (first `len//3` images in file-name order) is the same as in the AnomalyDiffusion evaluation code, so training images never overlap with the evaluation test images.
+For each defect type, images are sorted by file name and split as in the paper:
+
+- the **first `len//3`** image-mask pairs are used for **training**;
+- the masks of the **remaining 2/3** are applied to normal images for **generation**, and those real images form the **test set** for evaluation.
+
+The same split rule (`split_defect_files` in `data_loader.py`) is used by training, generation, KID / IC-LPIPS, and the AnomalyDiffusion downstream code, so training images never overlap with the evaluation test images.
 
 ## 2. Training
 
@@ -45,108 +44,131 @@ One defect type (paper settings: LoRA rank 8 / alpha 16, batch 4, 2,000 steps, l
 
 ```bash
 .venv/bin/python train.py \
-  --data_dir ~/Data/mvtec_split --data_layout flux_mvtec7 \
+  --data_dir ~/Data/mvtec \
   --object_class hazelnut --defect_type crack \
-  --output_dir outputs/flux_mvtec7/hazelnut/crack \
+  --output_dir outputs/ckpt/hazelnut/crack \
   --max_train_steps 2000 --save_steps 500 --seed 0
 ```
 
-All 73 MVTec defect types (GPU 0; finished types are skipped; progress in `outputs/flux_mvtec7/summary.log`):
+All defect types of one object (GPU 0):
 
 ```bash
-bash scripts/train_all_mvtec.sh 0 ~/Data/mvtec_split outputs/flux_mvtec7
+OBJ=hazelnut
+for t in $(ls ~/Data/mvtec/$OBJ/test | grep -v '^good$'); do
+  [ -f outputs/ckpt/$OBJ/$t/checkpoints/checkpoint_final.pt ] && continue   # skip finished types
+  CUDA_VISIBLE_DEVICES=0 .venv/bin/python train.py --data_dir ~/Data/mvtec \
+    --object_class $OBJ --defect_type $t --output_dir outputs/ckpt/$OBJ/$t \
+    --max_train_steps 2000 --save_steps 500 --seed 0
+done
 ```
 
-Output: `outputs/flux_mvtec7/<obj>/<type>/checkpoints/checkpoint_final.pt` (about 28–45 min and 21 GB of GPU memory per type)
+Output: `outputs/ckpt/<obj>/<type>/checkpoints/checkpoint_final.pt` (about 28–45 min and 21 GB of GPU memory per type)
 
 ## 3. Generation
 
-Masks not used for training (2/3) are applied to normal images. For each (image, mask) pair, 8 samples are generated and the one with the highest LPIPS inside the mask is kept (Low-Fidelity Selection).
-The paper does not specify the CFG scale; after comparing values we use **guidance scale 3.0** (at 7.5, defects become over-saturated).
+The held-out masks (2/3) are applied to normal images from `train/good`. For each (image, mask) pair, 8 samples are generated and the one with the highest LPIPS inside the mask is kept (Low-Fidelity Selection).
+The paper does not specify the CFG scale; after comparing values we use **guidance scale 3.0** (at the diffusers default 7.5, defects become over-saturated). Pass it explicitly, since the `inference.py` default is 7.5.
 
 One defect type, 1,000 images:
 
 ```bash
 .venv/bin/python inference.py \
-  --checkpoint outputs/flux_mvtec7/hazelnut/crack/checkpoints/checkpoint_final.pt \
+  --checkpoint outputs/ckpt/hazelnut/crack/checkpoints/checkpoint_final.pt \
   --object_class hazelnut --defect_type crack \
-  --data_dir ~/Data/mvtec_split --data_layout flux_mvtec7 --mask_split heldout \
-  --output_dir outputs/generated/flux_mvtec7/hazelnut \
+  --data_dir ~/Data/mvtec \
+  --output_dir outputs/generated/hazelnut \
   --total_images 1000 --num_samples 8 --steps 50 --seed 0 --guidance_scale 3.0 --skip_existing
 ```
 
-Several objects split across GPUs (each number in `GPUS` is one process):
+- `--skip_existing` resumes an interrupted run.
+- To split one defect type across several GPUs, run the same command with `--num_shards N --shard_id k` (k = 0 … N-1) in N processes.
 
-```bash
-DATA_DIR=~/Data/mvtec_split GS=3.0 GPUS="0 0 1 1" \
-  bash scripts/generate_sharded.sh outputs/generated/flux_mvtec7 1000 bottle hazelnut zipper
-```
-
-Output: `outputs/generated/flux_mvtec7/<obj>/<type>/NNNN_generated.png`, `NNNN_mask.png`, `NNNN_original.png`
+Output: `outputs/generated/<obj>/<type>/NNNN_generated.png`, `NNNN_mask.png`, `NNNN_original.png`
 
 ## 4. Evaluation
 
-The evaluation scripts share these variables. `MVTEC` is the **original MVTec AD folder**, not the split folder.
+### 4.0 Convert the generated images to the evaluation format
+
+The evaluation code (KID, IC-LPIPS, AnomalyDiffusion) reads `<root>/<obj>/<type>/{image,mask,ori}/NNNN.png`. Make symlinks:
 
 ```bash
-export EVAL_PYTHON=$PWD/.venv/bin/python
-export MVTEC=~/Data/mvtec
-export GEN_ROOT=$PWD/outputs/generated/flux_mvtec7
+OBJ=hazelnut
+for d in outputs/generated/$OBJ/*/; do
+  t=$(basename "$d"); out=outputs/eval_data/$OBJ/$t
+  mkdir -p $out/image $out/mask $out/ori
+  for f in "$d"*_generated.png; do
+    n=$(basename "$f" _generated.png)
+    ln -sf "$(realpath "$f")"                  $out/image/$n.png
+    ln -sf "$(realpath "$d${n}_mask.png")"     $out/mask/$n.png
+    ln -sf "$(realpath "$d${n}_original.png")" $out/ori/$n.png
+  done
+done
 ```
+
+Only defect-type folders may exist under `outputs/eval_data/<obj>/` (the loaders treat every entry as a defect class).
 
 ### 4.1 Image quality: KID, IC-LPIPS
 
 ```bash
-OUT=outputs/eval/quality bash scripts/eval_quality.sh 0 bottle hazelnut zipper
+.venv/bin/python evaluation/cal_kid_edit.py --real_path ~/Data/mvtec \
+  --generated_path outputs/eval_data --output_path outputs/eval/quality --category hazelnut --seed 0
+.venv/bin/python evaluation/cal_ic_lpips.py --mvtec_path ~/Data/mvtec \
+  --gen_path outputs/eval_data --output_path outputs/eval/quality --category hazelnut
 ```
 
-- KID is measured against all real defect images (`all`) and against real images excluding the training 1/3 (`heldout`, as in the paper).
-- Output: `outputs/eval/quality/` (KID ×10³, IC-LPIPS)
+- KID compares the generated images with the real **test** images only (each defect type without the training 1/3). Results are reported ×10³.
+- IC-LPIPS clusters the generated images around the first 1/3 of the real images (as in the AnomalyDiffusion protocol) and averages the intra-cluster LPIPS.
+- Output: logs in `outputs/eval/quality/`
 
 ### 4.2 Downstream: localization, classification
 
 We use the AnomalyDiffusion evaluation code (`evaluation/anodiff/`), modified to use 1,000 images per defect type.
-Localization uses a UNet (AUROC, AP, F1-max, PRO) and classification uses ResNet-34 (accuracy); the test set is the remaining 2/3 of MVTec test defect images.
+Localization uses a UNet with focal loss (AUROC, AP, F1-max, PRO) and classification uses ResNet-34 (accuracy); the test set is the remaining 2/3 of the MVTec test defect images.
 
 ```bash
-# (a) Train on generated images only (AnomalyDiffusion protocol)
-EVAL_ROOT=outputs/eval/downstream_gen bash scripts/eval_anodiff.sh 0 bottle hazelnut zipper
+OBJ=hazelnut; MVTEC=~/Data/mvtec
+DATA=$PWD/outputs/eval_data; ROOT=$PWD/outputs/eval/downstream; PY=$PWD/.venv/bin/python
+A=$PWD/evaluation/anodiff     # generated images only (paper protocol)
+mkdir -p $ROOT && cd $ROOT    # test-localization.py writes results/ relative to the working directory
 
-# (b) Train on generated images + real training defect images (the 1/3 split)
-ANODIFF_DIR=$PWD/evaluation/anodiff_real \
-LOC_EXTRA_ARGS="--max_per_class 1000 --gen_index random --loc_length 1000 --add_real_train" \
-CLF_EXTRA_ARGS="--max_per_class 1000 --add_real_train" \
-EVAL_ROOT=outputs/eval/downstream_real bash scripts/eval_anodiff.sh 0 bottle hazelnut zipper
+# localization (UNet, 200 epochs)
+$PY $A/train-localization.py --generated_data_path $DATA --mvtec_path $MVTEC --sample_name $OBJ \
+  --save_path checkpoints/localization --log_path logs --data_name defectfill \
+  --max_per_class 1000 --gen_index random --loc_length 1000 --gpu_id 0 --bs 8 --epochs 200
+$PY $A/test-localization.py --mvtec_path $MVTEC --sample_name $OBJ \
+  --checkpoint_path checkpoints/localization/defectfill_none/bs_8 --gpu_id 0
+
+# classification (ResNet-34, 30 epochs)
+$PY $A/train-classification.py --generated_data_path $DATA --mvtec_path $MVTEC --sample_name $OBJ \
+  --checkpoint_path checkpoints/classification --max_per_class 1000 --bs 8 --epochs 30
+$PY $A/test-classification.py --generated_data_path $DATA --mvtec_path $MVTEC --sample_name $OBJ \
+  --checkpoint_path checkpoints/classification/none --max_per_class 1000
+cd -
 ```
 
-Output: `<EVAL_ROOT>/localization_result.csv`, `<EVAL_ROOT>/classification_result.txt` (about 2 hours per object)
+- Localization results: `outputs/eval/downstream/results/checkpoints_localization_defectfill_none_bs_8/result.csv`. Classification accuracy is printed by `test-classification.py`.
+- To also train on the real training defect images (the 1/3 split), use `A=$PWD/evaluation/anodiff_real` and add `--add_real_train` to the train-localization, train-classification, and test-classification commands (use a different `ROOT`).
+- About 2 hours per object on one RTX A6000.
 
 ## 5. Results
 
-Generated samples for different guidance scales and training steps (hazelnut/crack; rows: step 500 / 1000 / 2000; columns: original, gs 1 / 2 / 4 / 7.5).
-From gs 4 upward the defects become over-saturated; gs 1–2 produce realistic cracks.
+Guidance scale on bottle, 100 images per defect type (KID ×10³, real test images only):
 
-![CFG comparison, hazelnut](docs/reports/figures/noisy_generation/ckpt_hazelnut.png)
-
-Guidance scale on bottle, 100 images per defect type (KID ×10³):
-
-| Guidance scale | KID heldout ↓ | IC-LPIPS ↑ |
+| Guidance scale | KID ↓ | IC-LPIPS ↑ |
 |---|---|---|
 | 1.0 | 31.15 | 0.112 |
 | **3.0** | **22.34** | 0.129 |
 | 7.5 | 81.28 | 0.164 |
 | Paper | 30.99 | 0.12 |
 
-Average over 10 objects, gs 3.0, 1,000 images per defect type:
+Average over 10 objects (bottle, hazelnut, zipper, capsule, pill, toothbrush, carpet, leather, tile, wood), gs 3.0, 1,000 images per defect type:
 
 | Downstream training data | AUROC-P | AP-P | PRO | Classification acc. (%) |
 |---|---|---|---|---|
-| Generated only | 93.7 | 64.0 | 85.9 | 67.2 |
+| Generated only (paper protocol) | 93.7 | 64.0 | 85.9 | 67.2 |
 | Generated + real 1/3 | 98.5 | 81.4 | 95.3 | 85.0 |
-
-The diagnosis of the over-saturation problem is in [docs/reports/noisy_generation_diagnosis.md](docs/reports/noisy_generation_diagnosis.md) (Korean).
 
 ## Notes
 
 - The downstream evaluation code is copied and modified from [AnomalyDiffusion](https://github.com/sjtuplayer/anomalydiffusion).
-- A coding agent (Claude Code) was used during development. Its working rules are in `CLAUDE.md` and the full log is in `docs/conversation_log.md`.
+- A coding agent (Claude Code) was used during development.
